@@ -51,10 +51,16 @@ class ResourceNodes:
         for option in options:
             option["constraint_issues"] = transport_issues(option,ctx,req)
         allowed = [option for option in options if not option["constraint_issues"]]
-        # Price and duration shortlists retain distinct useful alternatives without mapping every hit.
-        priced = sorted(allowed,key=lambda item:(item.get("price") is None,item.get("price") or 0))[:3]
-        timed = sorted(allowed,key=lambda item:str(item.get("arrival") or "99"))[:3]
-        shortlist = list({item["id"]:item for item in [*priced,*timed]}.values())
+        # 同一班次的多个席别/报价只保留最便宜的一个，候选不被同一班次占满。
+        distinct = {}
+        for option in sorted(allowed,key=lambda item:(item.get("price") is None,item.get("price") or 0)):
+            distinct.setdefault((option.get("name"),option.get("departure")),option)
+        allowed = list(distinct.values())
+        # 最便宜、最早到达（到达当天多玩）、最晚出发（离开当天多玩）各留几班，供资源 Agent 比较。
+        priced = allowed[:3]
+        arriving = sorted(allowed,key=lambda item:str(item.get("arrival") or "99"))[:2]
+        leaving = sorted((item for item in allowed if item.get("departure")),key=lambda item:str(item["departure"]),reverse=True)[:2]
+        shortlist = list({item["id"]:item for item in [*priced,*arriving,*leaving]}.values())
         for option in shortlist:
             departure = timestamp(option.get("departure"),ctx["date"])
             arrival = timestamp(option.get("arrival"),ctx["date"])
@@ -104,9 +110,35 @@ class ResourceNodes:
                 selected.append(stop)
         return [stop["map_place"]["name"] for stop in selected]
 
+    async def mark_other_city(self,state,city,option):
+        """供应商按地点名搜索时可能返回邻市的酒店（如查广州返回佛山南海）：按供应商坐标逆地理核对所在城市，
+        不符时记为不满足硬条件并返回 True。"""
+        if not option.get("location") or not hasattr(self.amap,"regions_at"):
+            return False
+        try:
+            regions = await self.amap.regions_at(state["trip_id"],option["location"])
+        except ToolError:
+            return False
+        # 敦煌返回「酒泉市/敦煌市」、大理返回「大理白族自治州」、北京和香港只有省级名称：旅行城市出现在任一级名称里就算本市。
+        core = city.removesuffix("市")
+        if regions and core and not any(core in region for region in regions):
+            located = regions[1] if len(regions) > 2 else regions[-1]
+            option["constraint_issues"] = list(dict.fromkeys([*(option.get("constraint_issues") or []),f"酒店位于{located}，不在{city}"]))
+            return True
+        return False
+
     async def enrich_hotels(self,state,city,options):
         unique = list({str(item.get("supplier_id") or item["name"]):item for item in options}.values())
-        shortlist = sorted(unique,key=lambda item:(item.get("price") is None,item.get("price") or 0))[:6]
+        # 按价格顺序核对所在城市，凑够 6 家本市酒店再比较通勤。
+        shortlist, elsewhere = [],[]
+        for option in sorted(unique,key=lambda item:(item.get("price") is None,item.get("price") or 0)):
+            if len(shortlist) >= 6:
+                break
+            if await self.mark_other_city(state,city,option):
+                option.update(map_place=None,commute_minutes=None,walking_meters=None,comparison_unknown=[])
+                elsewhere.append(option)
+            else:
+                shortlist.append(option)
         for option in shortlist:
             unknown, total, walking = [],0,0
             exceeds_limit = False
@@ -153,7 +185,7 @@ class ResourceNodes:
                 unknown.append("酒店未匹配到唯一地点，通勤无法比较")
             option.update(commute_minutes=total if place and not unknown else None,walking_meters=walking,
                 comparison_unknown=list(dict.fromkeys(unknown)),constraint_issues=["住宿接驳步行已超过每日上限"] if exceeds_limit else [])
-        return shortlist
+        return shortlist+elsewhere[:3]
 
     def segments(self,state):
         days = state["selected_route"]["days"]
@@ -316,6 +348,7 @@ class ResourceNodes:
                 if selected is None:
                     errors.append("原住宿未取得身份、房型和日期一致且满足约束的新结果，保留旧安排供处理，不能视为本次已核实")
             else:
+                await asyncio.gather(*(self.mark_other_city(state,city,option) for option in options))
                 selected, reason = await self.resource_agent.choose(state,options,f"{city}住宿{nights}晚，{req['rooms']}间，整段费用口径必须明确。"+state.get("change",{}).get("explanation",""))
             if selected is None and entry_id in old and old[entry_id].get("selected") and old[entry_id].get("context") == ctx:
                 kept = copy.deepcopy(old[entry_id]); kept["errors"] = errors+["本次未获得替代方案，保留原住宿；原报价未重新确认"]

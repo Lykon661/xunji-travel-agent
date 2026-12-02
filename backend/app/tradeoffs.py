@@ -364,6 +364,10 @@ def prepare(state, itinerary, unmet=(), automatic=True):
                 elif issue["code"] in {"appointment_time","locked_time"}:
                     affected = issue.get("dates") or [day["date"] for day in actions._route_days(work) if identity in day.get("stop_ids",[])]
                     choices.append(([{"type":"retain_free_time","date":day,"free_minutes":0} for day in affected],issue))
+                elif issue["code"] in {"transport_time","arrival_conflict","departure_conflict","tail_conflict"}:
+                    # 系统选的班次与当天安排冲突时，直接改选模拟后不再冲突的班次（用户选的班次不在此列，权限检查会排除）。
+                    choices.extend((proposed,issue) for _,proposed in _offers(work,issue)
+                                   if proposed and all(action.get("resource_id") for action in proposed))
                 elif issue["code"] == "stop_unplaced" and identity in work.get("stops",{}):
                     stop = work["stops"][identity]
                     fixed = fixed_dates(work).get(identity)

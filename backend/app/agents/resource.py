@@ -47,7 +47,11 @@ class ResourceAgent(AgentRuntime):
             choice = await self.ask(state,ResourceChoice,
                 "只从已查询资源选择一个ID，优先用户条件，再比较费用口径、时间、接驳和住宿通勤。"
                 "不安排游览、不修改日期和需求。未知费用不能当便宜，不把展示价或床型当最终总价或库存保证。"
-                "必须返回selected_id，没有合适资源返回null，并用reason说明。",
+                "这些候选已由代码核查过用户硬性条件，查询时也已按床型、价格上限、直达等用户条件筛选；"
+                "price_basis为unknown、床型或库存未单列只说明需在预订时核实，不是排除理由，按展示的参考价比较即可。"
+                "城际交通要看到离时刻对当天游览的影响：到达城市的班次宜早到，离开城市（含返程）的班次在满足用户时间要求时宜晚出发，"
+                "保留当天游览时间，不要为接驳少几分钟就选清晨离开、让最后一天空着。"
+                "有候选时必须选出最合适的一个；只有所有候选都明显违反用户明确写出的要求时才返回null。用reason说明取舍和需核实的事项。",
                 {"requirements":state["requirements"],"task":request,
                  "options":[{k:v for k,v in option.items() if k != "raw"} for option in options]})
         except ToolError as exc:

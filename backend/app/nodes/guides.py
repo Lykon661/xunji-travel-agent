@@ -365,15 +365,18 @@ class GuideNodes:
                 self.store.add_source(state["trip_id"],source)
                 warnings.append(source["error"])
         chosen = {source["id"]:source for source in sources}
-        for source in chosen.values():
-            if source.get("extraction") and source.get("extraction_cities") == req.cities and source.get("extraction_version") == 4:
-                continue
-            self.emit(state,"parsing","正在解析攻略：" + source["title"])
-            try:
-                source = await self.parse_source(source,req.cities)
-            except ToolError as exc:
-                source["error"] = str(exc); warnings.append(source["title"]+"："+str(exc))
-            self.store.add_source(state["trip_id"],source)
+        # 各篇攻略的解析互不依赖，最多 3 篇同时解析；单篇失败只记提示，不影响其他篇。
+        parsing = asyncio.Semaphore(3)
+        async def parse_one(source):
+            async with parsing:
+                self.emit(state,"parsing","正在解析攻略：" + source["title"])
+                try:
+                    source = await self.parse_source(source,req.cities)
+                except ToolError as exc:
+                    source["error"] = str(exc); warnings.append(source["title"]+"："+str(exc))
+                self.store.add_source(state["trip_id"],source)
+        await asyncio.gather(*(parse_one(source) for source in chosen.values()
+            if not (source.get("extraction") and source.get("extraction_cities") == req.cities and source.get("extraction_version") == 4)))
         stops = self.source_stops(state["trip_id"], state["selected_source_ids"], state["requirements"])
         for identity,stop in stops.items():
             previous = state.get("stops",{}).get(identity,{})

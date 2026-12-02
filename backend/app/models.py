@@ -325,7 +325,7 @@ class UnmetReference(CoordinatorModel):
 class UnmetItem(CoordinatorModel):
     kind: Literal["stop_unplaced", "time_conflict", "capacity", "budget", "walking", "opening", "transfer", "lunch",
                   "place_identity", "hub_identity", "pool_shortage", "fact_unverified", "other"]
-    refs: list[UnmetReference] = Field(default_factory=list, max_length=24)
+    refs: list[UnmetReference] = Field(default_factory=list, max_length=60)
     dates: list[Date] = Field(default_factory=list, max_length=30)
     numbers: dict[Annotated[str, Field(min_length=1, max_length=80)], ActionNumber] = Field(default_factory=dict, max_length=16)
     detail: str = Field(default="", max_length=2000)
@@ -370,6 +370,12 @@ class RouteTurn(BaseModel):
     tools: list[RouteToolRequest] = Field(default_factory=list, max_length=4)
     candidate: Candidate | None = None
     unmet: list[UnmetItem] = Field(default_factory=list,max_length=40)
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def first_tools(cls, value):
+        # 一轮多请求的工具只执行前 4 个，其余下一轮再提，不因此整轮退回重答。
+        return value[:4] if isinstance(value, list) else value
 
     @model_validator(mode="after")
     def valid_turn(self):
@@ -531,9 +537,9 @@ class PlaceChoices(BaseModel):
 class OrderChoice(BaseModel):
     stop_ids: list[str]
     explanation: str = ""
-    durations: dict[str,int] = Field(default_factory=dict, max_length=12,
+    durations: dict[str,int] = Field(default_factory=dict, max_length=40,
         description="所选景点没有攻略参考时长时必须逐项填写预计游玩分钟数；全天园区须落实全天游玩时长，不得漏填后按90分钟处理")
-    start_times: dict[str,str] = Field(default_factory=dict, max_length=12,
+    start_times: dict[str,str] = Field(default_factory=dict, max_length=40,
         description="仅填写用户明确预约或指定的开始时刻；普通建议时间和旧计划start不是预约，不能复制到这里")
     short_day_reason: str = Field(default="", max_length=2000,
         description="确需在下午较早结束时，说明具体依据：用户要求半天/留白、开放或返程限制、步行限制或已选攻略无合适剩余景点；正常完整日留空")
@@ -790,7 +796,7 @@ class DecisionQuestion(CoordinatorModel):
     title: Annotated[str, Field(min_length=1, max_length=200)]
     question: ActionText
     why_needed: ActionText
-    unmet_refs: list[UnmetReference] = Field(default_factory=list, max_length=24)
+    unmet_refs: list[UnmetReference] = Field(default_factory=list, max_length=60)
     affected_dates: list[Date] = Field(default_factory=list, max_length=30)
     affected_stop_ids: list[ActionId] = Field(default_factory=list, max_length=80)
     options: list[DecisionOption] = Field(min_length=2, max_length=4)

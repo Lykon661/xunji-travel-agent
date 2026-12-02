@@ -84,10 +84,11 @@ class ProviderPrices(unittest.TestCase):
             "journeys":[{"journeyType":"直达","segments":[segment]}]}]}},"flight",context)
         train = normalize_resources({"status":0,"data":{"itemList":[{"price":"415.00","jumpUrl":"https://www.fliggy.com/t",
             "journeys":[{"journeyType":"直达","segments":[{**segment,"marketingTransportNo":"G1009"}]}]}]}},"train",context)
-        for options,name,price in ((flight,"MU2542",350),(train,"G1009",415)):
+        # 航班的机场名并入航站楼，到达和出发各自定位；火车站没有航站楼，保持原名。
+        for options,name,price,place in ((flight,"MU2542",350,"白云国际机场T3"),(train,"G1009",415,"白云国际机场")):
             self.assertEqual(len(options),1)
             self.assertEqual((options[0]["name"],options[0]["price"],options[0]["price_basis"]),(name,price,"person_segment"))
-            self.assertEqual((options[0]["departure"],options[0]["arrival_place"]),("2026-12-12 07:20:00","白云国际机场"))
+            self.assertEqual((options[0]["departure"],options[0]["arrival_place"]),("2026-12-12 07:20:00",place))
 
     def test_wrong_date_adult_price_is_not_attached_to_a_route(self):
         payload = {"adultPrice":"¥100","journeys":[{"segments":[{"marketingTransportNo":"G1","depDateTime":"2026-10-12 08:00:00"}]}]}

@@ -209,6 +209,15 @@ async def trip(trip_id: str):
     return result
 
 
+def past_start(requirements) -> str:
+    """出发日期早于今天（北京时间）时返回提示：酒店、天气和门票都查不到，规划没有意义。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    start = requirements.get("start_date") if isinstance(requirements,dict) else None
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    return f"出发日期 {start} 已经过去，请改成今天（{today}）或之后的日期再规划" if isinstance(start,str) and start and start < today else ""
+
+
 @app.patch("/api/trips/{trip_id}/requirements")
 async def save_requirements(trip_id: str, body: RequirementsSaveInput):
     planner = app.state.planner
@@ -216,6 +225,8 @@ async def save_requirements(trip_id: str, body: RequirementsSaveInput):
         planner.active(trip_id)
         if missing := body.requirements.missing():
             raise HTTPException(422,"请先填写："+"、".join(missing))
+        if message := past_start(body.requirements.model_dump(mode="json")):
+            raise HTTPException(422,message)
         return app.state.store.save_requirements(trip_id,body.requirements.model_dump(mode="json"),body.base_version,body.updated_at)
 
 
@@ -295,6 +306,9 @@ async def upload(filename: str):
 
 @app.post("/api/trips/{trip_id}/messages",status_code=202)
 async def message(trip_id: str,body: MessageInput):
+    stored = (app.state.store.trip(trip_id) or {}).get("document",{}).get("requirements",{})
+    if notice := past_start({**stored,**(body.requirements or {})}):
+        raise HTTPException(422,notice)
     run_id = await app.state.planner.submit(trip_id,body.base_version,body.content,body.requirements,body.retry,
                                           resume=body.resume,
                                           refresh_resources=body.refresh_resources,

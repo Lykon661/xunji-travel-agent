@@ -306,15 +306,37 @@ class ModelClient:
                 return {"message": "模型已连接并返回正文。", "model": config.model}
         raise StructuredOutputError("模型未返回连接结果。")
 
+def _escape_inner_quotes(text: str) -> str:
+    """把字符串值里未转义的英文双引号转义：引号后（跳过空白）不是 , } ] : 或结尾时，按正文引号处理。"""
+    out, in_string, escaped = [], False, False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                rest = text[index+1:].lstrip()
+                if rest and rest[0] not in ",}]:":
+                    out.append('\\"')
+                    continue
+                in_string = False
+        elif char == '"':
+            in_string = True
+        out.append(char)
+    return "".join(out)
+
+
 def parse_json(text: str) -> dict:
     text = text.strip()
     # Reasoning-capable gateways sometimes put a private thought section or
     # Markdown fence around the JSON despite the requested response format.
     text = re.sub(r"^<think>.*?</think>\s*", "", text, flags=re.IGNORECASE | re.DOTALL)
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
-    decoder = json.JSONDecoder()
+    # 字符串里的换行等控制字符按原样接受（strict=False）。
+    decoder = json.JSONDecoder(strict=False)
     try:
-        value = json.loads(text)
+        value = json.loads(text, strict=False)
     except json.JSONDecodeError:
         # Accept prose around one complete root object, but never skip a
         # broken root and mistake one of its nested objects for the result.
@@ -324,9 +346,15 @@ def parse_json(text: str) -> dict:
         try:
             value, _ = decoder.raw_decode(text[start:])
         except json.JSONDecodeError as exc:
-            raise StructuredOutputError(
-                f"模型返回的 JSON 无法解析：内容不完整或格式错误（第 {exc.lineno} 行，第 {exc.colno} 列）。"
-            ) from exc
+            # 最常见的格式错误是正文里直接写了英文双引号；转义后能完整解析才采用，结果仍要经过结构校验。
+            try:
+                value, _ = decoder.raw_decode(_escape_inner_quotes(text[start:]))
+            except json.JSONDecodeError:
+                around = text[start:][max(0, exc.pos-40):exc.pos+20].replace("\n", " ")
+                raise StructuredOutputError(
+                    f"模型返回的 JSON 无法解析：内容不完整或格式错误（第 {exc.lineno} 行，第 {exc.colno} 列，{exc.msg}，"
+                    f"出错位置附近：…{around}…）。字符串里的英文双引号须写成 \\\" 或改用中文引号。"
+                ) from exc
     if not isinstance(value, dict):
         raise StructuredOutputError("模型应返回 JSON 对象。")
     return value

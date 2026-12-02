@@ -1,7 +1,7 @@
 import copy
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .actions import _route_days, optional_stop_issue
 from .authority import USER_SOURCES
@@ -346,6 +346,13 @@ def plan_day(state, window, identities, moves=None, preserved=None, order=None, 
             candidate = max(frontier,key=score)
             if score(candidate) > score(best):
                 best = candidate
+    # 离开日中午前后结束游览、下午才到车站或机场时，先吃午饭再出发；否则路上正值饭点却没有安排吃饭。
+    # 只在不耽误班次时补，补不下就照旧出发。
+    if (not best.lunch and best.visits and window.get("tail",{}).get("label") == "前往出发车站或机场"
+            and best.visits[0]["start_minutes"] < 780 and 690 <= best.time <= 810 and finish(best)[0] > 810):
+        fed = replace(best,time=best.time+60,lunch={"start":best.time,"end":best.time+60,"within":None})
+        if finish(fed)[0] <= deadline:
+            best = fed
     final,return_move,tail_walk,_ = finish(best)
     selected = [item["id"] for item in best.visits]
     return {"date":day,"city":window["city"],"visits":list(best.visits),"stop_ids":selected,"lunch":best.lunch,
@@ -610,6 +617,9 @@ def plan_trip(state, routes, windows, moves=None, preserved=None, exact_orders=N
             if not allow_fill or spare_minutes(result,window) < 90 or len(result["stop_ids"]) >= MAX_DAY_STOPS:
                 break
             pool = []
+            # 当天空闲超过 5 小时（例如上午在远郊景点就结束了）时，补位可去估计 90 分钟以内的地点，
+            # 宁可多坐一段车，也不让整个下午空着。
+            far_fill = not state.get("duplicate_repair_dates") and spare_minutes(result,window) >= 300
             for identity,stop in stops.items():
                 if (stop.get("city") != window["city"] or is_dining(stop) or canonical_key(stop) in occupied | excluded_keys
                         or identity in suppressed or identity in areas
@@ -626,7 +636,7 @@ def plan_trip(state, routes, windows, moves=None, preserved=None, exact_orders=N
                 nearby = [estimate_move(state,stops[other],stop) for other in result["stop_ids"]]
                 nearest = min(nearby,key=lambda move:(move["estimate_minutes"],move.get("distance_meters") or math.inf)) if nearby else {}
                 travel = nearest.get("estimate_minutes",0)
-                if travel > (40 if state.get("duplicate_repair_dates") else 50):
+                if travel > (40 if state.get("duplicate_repair_dates") else 90 if far_fill else 50):
                     continue
                 meters = nearest.get("distance_meters") or 0
                 band = 0 if travel <= 15 else 1 if travel <= 30 else 2 if travel <= 40 else 3
@@ -634,13 +644,13 @@ def plan_trip(state, routes, windows, moves=None, preserved=None, exact_orders=N
                 evening = bool(NIGHT.search(stop.get("name","")) or opening["status"] == "open" and any(b >= 1200 for a,b in opening["windows"]))
                 pool.append((-level,band,not evening if result["finish"] >= 960 else False,meters,identity,travel))
             placed = False
-            for radius in (40,50):
-                if radius == 50 and state.get("duplicate_repair_dates"):
+            for radius,inner in ((40,0),(50,40),(90,50)):
+                if radius > 40 and state.get("duplicate_repair_dates"):
                     break
-                if radius == 50 and spare_minutes(result,window) < 150:
+                if radius == 50 and spare_minutes(result,window) < 150 or radius == 90 and not far_fill:
                     break
                 for *_,identity,travel in sorted(pool):
-                    if travel > radius or radius == 50 and travel <= 40:
+                    if travel > radius or travel <= inner:
                         continue
                     trial = compute(day_date,[*result["stop_ids"],identity])
                     if state.get("duplicate_repair_dates"):

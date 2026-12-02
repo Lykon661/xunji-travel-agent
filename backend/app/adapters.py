@@ -182,20 +182,29 @@ class Models:
                 started = monotonic()
                 logger.info("Model request started: schema=%s attempt=%s model=%s timeout_seconds=%s input_text_chars=%s images=%s",
                     schema.__name__,attempt+1,getattr(config,"model","unknown"),getattr(config,"timeout_seconds",None),input_chars,len(images or []))
-                try:
-                    cancel_event = Event()
-                    worker = asyncio.create_task(asyncio.to_thread(self.client.complete,messages,
-                        json_mode=True,config=config,cancel_event=cancel_event))
+                # 连接中断、限流和服务端 5xx 多为很快返回的临时故障：同一请求稍等后重试一次，避免整次规划失败。
+                # 超时不重试：已经等满了超时时间，再等一轮会让用户等待翻倍。
+                for network_attempt in range(2):
                     try:
-                        text = await asyncio.shield(worker)
-                    except asyncio.CancelledError:
-                        cancel_event.set()
-                        await asyncio.gather(worker,return_exceptions=True)
-                        raise
-                except ModelRuntimeError as exc:
-                    logger.warning("Model request failed: schema=%s attempt=%s elapsed_seconds=%.3f timed_out=%s status=%s",
-                        schema.__name__,attempt+1,monotonic()-started,exc.timed_out,exc.status_code)
-                    raise
+                        cancel_event = Event()
+                        worker = asyncio.create_task(asyncio.to_thread(self.client.complete,messages,
+                            json_mode=True,config=config,cancel_event=cancel_event))
+                        try:
+                            text = await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            cancel_event.set()
+                            await asyncio.gather(worker,return_exceptions=True)
+                            raise
+                        break
+                    except ModelRuntimeError as exc:
+                        logger.warning("Model request failed: schema=%s attempt=%s elapsed_seconds=%.3f timed_out=%s status=%s",
+                            schema.__name__,attempt+1,monotonic()-started,exc.timed_out,exc.status_code)
+                        transient = not exc.timed_out and (exc.status_code in {425,429,500,502,503,504,520,522,529} or (
+                            exc.status_code is None and not isinstance(exc,ModelImageNotSupported) and "Node.js" not in str(exc)))
+                        if network_attempt or not transient:
+                            raise
+                        await asyncio.sleep(3)
+                        started = monotonic()
                 logger.info("Model request completed: schema=%s attempt=%s elapsed_seconds=%.3f output_chars=%s",
                     schema.__name__,attempt+1,monotonic()-started,len(text))
                 parsed = None
@@ -207,8 +216,9 @@ class Models:
                     issue_types = [item["type"] for item in exc.errors(include_url=False,include_input=False)] if isinstance(exc,ValidationError) else ["structured_output"]
                     present = [field for field in schema.model_fields if parsed is not None and field in parsed]
                     shape = "unparsed" if parsed is None else "empty_object" if not parsed else "json_schema" if set(parsed) & {"properties","$defs","$schema"} else "object"
-                    logging.getLogger(__name__).warning("Model output rejected: schema=%s attempt=%s issues=%s error_types=%s known_fields=%s root_shape=%s field_count=%s",
-                                                        schema.__name__, attempt + 1, detail, issue_types[:5], present, shape, len(parsed) if parsed is not None else 0)
+                    logging.getLogger(__name__).warning("Model output rejected: schema=%s attempt=%s issues=%s error_types=%s known_fields=%s root_shape=%s field_count=%s root_keys=%s",
+                                                        schema.__name__, attempt + 1, detail, issue_types[:5], present, shape, len(parsed) if parsed is not None else 0,
+                                                        [str(key)[:30] for key in list(parsed)[:8]] if isinstance(parsed,dict) else type(parsed).__name__)
                     if attempt:
                         raise ToolError("model_format", f"模型返回的数据不符合结构：{detail}。自动纠正后仍未通过，请重试") from exc
                     messages.extend([{"role":"assistant","content":text},
@@ -517,6 +527,13 @@ def normalize_resources(payload, kind: str, context: dict) -> list[dict]:
                   "cancellation":first(row,"cancelPolicy","refundPolicy"),"breakfast":row.get("breakfast"),
                   "platform_hint":str(payload.get("systemMessage") or "")[:2000] if isinstance(payload,dict) else "",
                   "confirmed":False}
+        # 同一机场的到达和出发可能在不同航站楼（如到 T3、从 T2 走），地点按名称缓存：把航站楼并进机场名，
+        # 两段各自定位到自己的航站楼，不会共用先定位的那一个。
+        if kind == "flight":
+            for place_key,terminal_key in (("departure_place","departure_terminal"),("arrival_place","arrival_terminal")):
+                place, terminal = option.get(place_key),str(option.get(terminal_key) or "").strip().upper()
+                if isinstance(place,str) and re.fullmatch(r"T\d",terminal) and terminal not in place.upper():
+                    option[place_key] = place+terminal
         result.append(option)
         if len(result) >= 12:
             break
@@ -1279,6 +1296,17 @@ class Amap:
                 if resolved_city and resolved_city.rstrip("市") == city.rstrip("市"):
                     return {"name":resource["name"],"location":points[0]["location"],"address":resource["address"],"cityname":resolved_city,"match_basis":"地址地理编码与行政区核对，POI待确认"}
         return None
+
+    async def regions_at(self, trip_id, location):
+        """坐标所在的省、市、区县名称（逆地理编码）。县级市、自治州下的城市和直辖市、港澳要靠区县或省级名称判断，
+        所以三级都返回；取不到时返回空列表。"""
+        point = coordinates({"location":location})
+        if point is None:
+            return []
+        payload = await self.call(trip_id,"maps_regeocode",{"location":location,"longitude":str(point[0]),"latitude":str(point[1])})
+        row = next((row for row in walk_records(payload) if any(isinstance(row.get(key),str) and row.get(key)
+                    for key in ("province","city","district"))),{})
+        return [row[key] for key in ("province","city","district") if isinstance(row.get(key),str) and row.get(key)]
 
     async def business_areas(self, trip_id, location):
         from .hotel_planning import area_values

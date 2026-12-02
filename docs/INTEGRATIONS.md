@@ -6,7 +6,7 @@
 
 页面右上角「模型配置」：先添加服务商（接口根地址 + API Key，或订阅 OAuth 登录），再添加模型并「选择用于旅行规划」。图片攻略可以另选一个支持图片的模型，不选则复用规划模型。
 
-调用经由 `model-runtime/` 中的 Node 子进程（`@earendil-works/pi-ai` 1.0.4），后端通过 stdin/stdout 与常驻 worker 通信（[backend/app/llm.py](../backend/app/llm.py)、[model-runtime/bridge.mjs](../model-runtime/bridge.mjs)）。模型只能返回经 Pydantic 校验的 JSON；格式错误会带着具体字段错误重试一次，仍失败则报错，不采用无法校验的输出。
+调用经由 `model-runtime/` 中的 Node 子进程（`@earendil-works/pi-ai` 1.0.4），后端通过 stdin/stdout 与常驻 worker 通信（[backend/app/llm.py](../backend/app/llm.py)、[model-runtime/bridge.mjs](../model-runtime/bridge.mjs)）。模型只能返回经 Pydantic 校验的 JSON；格式错误会带着具体字段错误重试一次，仍失败则报错，不采用无法校验的输出。唯一的自动修补是 JSON 字符串里没转义的英文双引号（如 `"去"沙面"拍照"`）：解析失败时按下一个非空字符判断该引号是否在字符串中间并补上转义，修补后仍要通过校验。连接中断、限流和 5xx 等很快返回的临时故障，同一请求等 3 秒后重试一次；超时不重试，避免等待翻倍。
 
 兼容旧的环境变量 `TEXT_BASE_URL / TEXT_MODEL / TEXT_API_KEY` 和 `VISION_*`：没有网页保存的配置时，从 `.env` 导入。
 
@@ -14,7 +14,7 @@
 
 在高德开放平台创建「Web 服务」类型的 Key，填到「高德配置」，或在 `backend/.env` 中设置 `AMAP_API_KEY`（也兼容 `AMAP_MAPS_API_KEY`）。
 
-- 使用官方 Streamable HTTP MCP 地址，启动会话后读取工具 schema，再按 schema 调用地点搜索、详情、天气、路线工具。
+- 使用官方 Streamable HTTP MCP 地址，启动会话后读取工具 schema，再按 schema 调用地点搜索、详情、天气、路线工具，以及核对酒店所在城市用的逆地理编码（`maps_regeocode`）。
 - 一个规划任务复用一个 MCP 会话，单任务上限 300 次。高德按「单个接口」计 QPS，所以每个接口（搜索、详情、步行、公交……）单独限速：默认约 0.36 秒发出一个请求、最多 3 个同时进行，不同接口互不排队；同一时刻的相同请求只发一次。遇到限流（HTTP 429、`ACCESS_TOO_FREQUENT`、`CUQPS_HAS_EXCEEDED_THE_LIMIT`）该接口间隔加倍并退避重试，连续成功 8 次后逐步恢复。
 - 缓存：路线 5 分钟，天气 15 分钟，其他最多 30 分钟，内存中最多 512 项。
 - 多个 POI 候选无法唯一匹配时保留歧义交给用户选择，不默认取第一个。

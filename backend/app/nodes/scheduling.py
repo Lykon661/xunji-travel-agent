@@ -8,7 +8,7 @@ import re
 from .. import assumptions
 from ..authority import USER_SOURCES
 from ..opening import prepare as prepare_opening
-from ..scheduler import (MAX_DAY_STOPS, MAX_ROUTE_PASSES, MAX_LONG_LEG_TRIALS, MAX_LONG_LEG_QUERIES,
+from ..scheduler import (NIGHT, MAX_DAY_STOPS, MAX_ROUTE_PASSES, MAX_LONG_LEG_TRIALS, MAX_LONG_LEG_QUERIES,
                          long_leg_candidates, plan_day, plan_trip, reusable_move, route_metrics)
 from ..adapters import ToolError, map_link, navigation_link
 from ..models import UnmetItem, Requirements
@@ -26,6 +26,20 @@ from ..coordinator import _record_defaults
 from ..planning_repairs import protected_stops
 
 
+def idle_departure_start(state,day_date,city,start,deadline,tail_minutes):
+    """当天没有景点、只需前往车站或机场时的出门时刻。
+
+    默认 9 点开始只是排游览用的，不是用户要求：早班车当天按发车截止时间倒推出门，不算冲突。
+    当天到达本城（到了又走）或用户限定了最早出发时刻时，仍按原窗口判断。
+    """
+    if deadline is None or start + tail_minutes <= deadline or state["requirements"].get("earliest_departure"):
+        return start
+    if any(segment.get("selected") and segment["context"].get("date") == day_date and segment["context"].get("destination") == city
+           for segment in state.get("itinerary",{}).get("transport",[])):
+        return start
+    return max(0,deadline-tail_minutes)
+
+
 # 本次 activities 调用里的门票预查任务：排程第一次算出各天景点时启动，activities 结束前收尾。
 TICKET_PREFETCH = contextvars.ContextVar("ticket_prefetch",default=None)
 
@@ -33,6 +47,9 @@ TICKET_PREFETCH = contextvars.ContextVar("ticket_prefetch",default=None)
 class SchedulingNodes:
     async def window(self,state,day):
         start, end = 9*60,20*60
+        # 默认 20 点收尾；当天有夜游、夜景类地点时放宽到 21:30，夜间项目才能排在天黑以后而不挤掉其他景点。
+        if any(NIGHT.search(state.get("stops",{}).get(identity,{}).get("name","")) for identity in day.get("stop_ids",[])):
+            end = 21*60+30
         if state["requirements"].get("earliest_departure"):
             hour,minute = map(int,state["requirements"]["earliest_departure"].split(":"))
             start = hour*60+minute
@@ -126,7 +143,9 @@ class SchedulingNodes:
                     if terminal:
                         matched = [row for row in hubs if str(terminal).upper() in str(row["name"]).upper()]
                         plain = [row for row in matched if not re.search(r"[(（]",row["name"])]
-                        for group in (plain,matched):
+                        # 航站楼主楼（名称以「T3航站楼」结尾）优先于贵宾室、出发/到达层等子地点。
+                        building = [row for row in plain if re.search(re.escape(str(terminal).upper())+r"号?航站楼$",str(row["name"]).upper())]
+                        for group in (building,plain,matched):
                             if len(group) == 1:
                                 return group[0]["id"],"按班次航站楼"+str(terminal)+"唯一匹配"
                     if len(hubs) == 1:
@@ -265,7 +284,8 @@ class SchedulingNodes:
             "transfers":transfers,"weather":day_weather,"route_basis":"代码按优先级选择可行顺序，并用选定相邻路段实际耗时重算",
             "start_place":tail.get("start_name"),"end_place":tail.get("name"),"end_label":tail["label"],
             "available_start":start,"tail_deadline":end,"return_move":planned["return_move"],
-            "walking_meters":planned["walking_meters"],"tail_arrival":planned["finish"],
+            "walking_meters":planned["walking_meters"],"tail_arrival":planned["finish"] if planned.get("visits") else idle_departure_start(
+                state,day_date,city,planned["finish"],end,0),
             "adjustment":route_day.get("adjustment",""),"meal_estimate":state["requirements"]["people"]*100,
             "meal_basis":"餐饮暂按每人每天 100 元估算"},state)
 
@@ -835,7 +855,8 @@ class SchedulingNodes:
             movements = daily_movements(itinerary,day)
             day["walking_meters"] = sum(move.get("walking_meters") or 0 for move in movements)
             last = timestamp(day["activities"][-1]["end"],day["date"]) if day["activities"] else None
-            tail_start = last.hour*60+last.minute+(20 if destination else 0) if last else day.get("available_start",9*60)
+            tail_start = last.hour*60+last.minute+(20 if destination else 0) if last else idle_departure_start(
+                state,day["date"],day["city"],day.get("available_start",9*60),day.get("tail_deadline"),tail_minutes)
             day["return_start"],day["return_end"] = self.clock(tail_start),self.clock(tail_start+tail_minutes)
             day["tail_arrival"] = tail_start+tail_minutes
             self.update_day_places(state,day,refresh_dining=False)
