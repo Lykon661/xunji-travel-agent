@@ -15,7 +15,7 @@
 在高德开放平台创建「Web 服务」类型的 Key，填到「高德配置」，或在 `backend/.env` 中设置 `AMAP_API_KEY`（也兼容 `AMAP_MAPS_API_KEY`）。
 
 - 使用官方 Streamable HTTP MCP 地址，启动会话后读取工具 schema，再按 schema 调用地点搜索、详情、天气、路线工具。
-- 一个规划任务复用一个 MCP 会话；调用串行，单任务上限 300 次。遇到限流（HTTP 429、`ACCESS_TOO_FREQUENT`、`CUQPS_HAS_EXCEEDED_THE_LIMIT`）按退避重试。
+- 一个规划任务复用一个 MCP 会话，单任务上限 300 次。高德按「单个接口」计 QPS，所以每个接口（搜索、详情、步行、公交……）单独限速：默认约 0.36 秒发出一个请求、最多 3 个同时进行，不同接口互不排队；同一时刻的相同请求只发一次。遇到限流（HTTP 429、`ACCESS_TOO_FREQUENT`、`CUQPS_HAS_EXCEEDED_THE_LIMIT`）该接口间隔加倍并退避重试，连续成功 8 次后逐步恢复。
 - 缓存：路线 5 分钟，天气 15 分钟，其他最多 30 分钟，内存中最多 512 项。
 - 多个 POI 候选无法唯一匹配时保留歧义交给用户选择，不默认取第一个。
 - 未配置时，路线耗时标为「估算」（市内 45 分钟、车站接驳 60 分钟），候选不能通过审查。
@@ -24,7 +24,9 @@
 
 `scripts/setup.ps1` 会在 `model-runtime/` 中安装官方 `@fly-ai/flyai-cli`，也可以使用全局安装的版本。在「飞猪配置」中填写 API Key（或 `.env` 的 `FLYAI_API_KEY`）。
 
-用到的命令：`search-train`、`search-flight`、`search-hotel`、`search-poi`。成功结果缓存 10 分钟，「更新报价」会绕过缓存。
+用到的命令：`search-train`、`search-flight`、`search-hotel`、`search-poi`。成功结果缓存 10 分钟，「更新报价」会绕过缓存；相同参数的查询正在进行时，后来的请求等它结束再读缓存，不另起进程。
+
+Windows 上启动一次 Node 子进程约 0.5 秒，而且会卡住调用线程，所以子进程在线程里启动和读取（`adapters.process`），不阻塞事件循环里的高德、模型等并发请求。飞猪接口有频率限制，并发启动容易返回 `flyai_rate_limit`，因此各次 CLI 调用之间至少间隔 `FLYAI_INTERVAL`（0.6 秒，全局共用）。
 
 Windows 下 CLI 退出时可能触发 libuv 的 `UV_HANDLE_CLOSING` 断言，所以直接调用 Node 入口并预加载 [model-runtime/flyai-exit.cjs](../model-runtime/flyai-exit.cjs)，让输出和句柄清理完再退出。用户输入不经 shell 拼接。
 

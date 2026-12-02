@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import re
@@ -5,6 +6,9 @@ from datetime import date, timedelta
 from functools import lru_cache
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+# 营业时间原文每组至多这么多条交给模型，各组并发解析。
+OPENING_CHUNK = 6
 
 
 class OpeningRule(BaseModel):
@@ -193,6 +197,22 @@ def evaluate(schedule, day_date=None):
             "last_entry_minutes":min(entries) if entries else None, "note":note}
 
 
+def listed_weekdays(text):
+    """原文提到的星期并集；原文写了每天、全年等说法时返回 None，表示不能据此推断闭馆。"""
+    claim = re.sub(r"星期|礼拜", "周", text or "").replace("周天", "周日")
+    if re.search(r"每日|每天|天天|全年|全周|7\s*[x×*]\s*24", claim):
+        return None
+    days = set()
+    for week in re.finditer(WEEK, claim):
+        first, last = "一二三四五六日".index(week[1]), "一二三四五六日".index(week[2] or week[1])
+        days.update(range(first, last+1) if first <= last else [*range(first, 7), *range(last+1)])
+    if re.search(r"周末|双休", claim):
+        days.update((5, 6))
+    if "工作日" in claim:
+        days.update(range(5))
+    return days or None
+
+
 def reference(stop, day_date=None):
     text = claim_for(stop)
     stored = stop.get("opening_schedule") or {}
@@ -201,6 +221,18 @@ def reference(stop, day_date=None):
     except (ValueError, TypeError, KeyError, ValidationError):
         schedule = OpeningSchedule(unknown=True)
     result = evaluate(schedule, day_date)
+    # 原文杂乱、代码和模型都解析不出规则时，仍按原文列出的星期判断：
+    # 例如「周二至周五…周六至周日…」从未提到周一，周一按闭馆处理，宁可换一天也不让人白跑。
+    try:
+        target = date.fromisoformat(str(day_date)) if day_date and result["unknown"] else None
+    except ValueError:
+        target = None
+    listed = listed_weekdays(text) if target else None
+    if listed and target.weekday() not in listed:
+        weekday = "一二三四五六日"[target.weekday()]
+        result = {"status":"closed", "closed":True, "unknown":False, "windows":[], "last_entry_minutes":None,
+                  "note":"营业时间原文未能完整解析，但未列出周"+weekday+"，按闭馆处理"
+                         +("；节假日开放须另行核实" if re.search(HOLIDAY, text) else "")}
     place = stop.get("map_place") or {}
     mapped = any(isinstance(place.get(key),str) and place[key].strip() == text for key in ("opentime2","open_time"))
     if mapped:
@@ -228,27 +260,37 @@ async def prepare(models, store, state, stops, dates):
     if not missing:
         return
     schedules = {}
-    batch_key = "opening_batch:v1:"+str(state.get("generation") or state.get("run_id"))
-    attempted = store.agent_result(state["trip_id"],batch_key)
-    try:
-        if attempted:
-            raise ValueError("本次行程已批量解析过营业时间；新增未识别文本暂记未知")
-        store.save_agent_result(state["trip_id"],batch_key,{"texts":list(missing)})
-        result = await models.ask(OpeningBatch,
-            "只将texts中的营业时间原文转换为规则，不推测原文没有的事实。每条text原样返回一次。"
-            "date_ranges端点用MM-DD或YYYY-MM-DD，months为1至12，weekdays为周一0至周日6；空数组表示不限定。"
-            "日期范围优先于月份，月份优先于默认；同层星期规则未覆盖的星期闭馆。"
-            "windows和last_entry单位为午夜起分钟，00:00至24:00为0至1440；停止入场必须在时段内。"
-            "法定节假日例外仅记holiday_note，不混入常规规则。多个场馆的不同时间无法确定主场馆时unknown=true。"
-            "不能可靠解析则unknown=true且rules为空。", {"texts":list(missing)})
-        for item in result.schedules:
-            if item.text in missing and item.text not in schedules:
-                try:
-                    schedules[item.text] = checked(item.schedule)
-                except (ValueError, TypeError, ValidationError) as error:
-                    logging.getLogger(__name__).warning("Opening fallback result invalid: %s", error)
-    except Exception as error:
-        logging.getLogger(__name__).warning("Opening fallback unavailable: %s", error)
+    # 输出越长模型越慢：原文按每组至多 OPENING_CHUNK 条拆开并发解析。
+    # 同一轮同一组原文只批量解析一次；景点与餐厅可分批解析（见 activities），互不阻挡。
+    texts = list(missing)
+    chunks = [texts[index:index+OPENING_CHUNK] for index in range(0,len(texts),OPENING_CHUNK)]
+    async def parse_chunk(chunk):
+        texts_digest = hashlib.sha256("\n".join(sorted(chunk)).encode()).hexdigest()[:16]
+        batch_key = "opening_batch:v1:"+str(state.get("generation") or state.get("run_id"))+":"+texts_digest
+        attempted = store.agent_result(state["trip_id"],batch_key)
+        try:
+            if attempted:
+                raise ValueError("本次行程已批量解析过营业时间；新增未识别文本暂记未知")
+            store.save_agent_result(state["trip_id"],batch_key,{"texts":chunk})
+            result = await models.ask(OpeningBatch,
+                "只将texts中的营业时间原文转换为规则，不推测原文没有的事实。每条text原样返回一次。"
+                "date_ranges端点用MM-DD或YYYY-MM-DD，months为1至12，weekdays为周一0至周日6；空数组表示不限定。"
+                "日期范围优先于月份，月份优先于默认；同层星期规则未覆盖的星期闭馆。"
+                "windows和last_entry单位为午夜起分钟，00:00至24:00为0至1440；停止入场必须在时段内。"
+                "法定节假日例外仅记holiday_note，不混入常规规则。多个场馆的不同时间无法确定主场馆时unknown=true。"
+                "不能可靠解析则unknown=true且rules为空。", {"texts":chunk})
+            for item in result.schedules:
+                if item.text in chunk and item.text not in schedules:
+                    try:
+                        schedules[item.text] = checked(item.schedule)
+                    except (ValueError, TypeError, ValidationError) as error:
+                        logging.getLogger(__name__).warning("Opening fallback result invalid: %s", error)
+        except Exception as error:
+            logging.getLogger(__name__).warning("Opening fallback unavailable: %s", error)
+    outcomes = await asyncio.gather(*(parse_chunk(chunk) for chunk in chunks),return_exceptions=True)
+    for outcome in outcomes:
+        if isinstance(outcome,BaseException) and not isinstance(outcome,Exception):
+            raise outcome
     for text, entry in missing.items():
         value = {"text":text, "schedule":schedules.get(text, OpeningSchedule(unknown=True)).model_dump(mode="json"), "parsed_by":"model"}
         if text in schedules:

@@ -113,6 +113,18 @@ class Planner(SubmitWorkflow, GuideNodes, CandidateNodes, ResourceNodes, Locatio
         self.store.event(state["run_id"],"progress",message,stage=stage)
         self.store.progress(state["trip_id"],stage,message)
 
+    def emit_preview(self, state: TripState, candidate: dict, stops: dict):
+        """选点后先把代码分好的每日景点发给前端；交通、时刻、门票仍在后续步骤核对，可能微调。
+
+        只是提前展示：没有当前运行（或运行已被替换）时不发，不影响规划流程。
+        """
+        store = getattr(self,"store",None)
+        if not state.get("run_id") or not hasattr(store,"active_run") or store.active_run(state["trip_id"]) != state["run_id"]:
+            return
+        days = [{"date":day["date"],"city":day["city"],"stops":[stops[identity]["name"] for identity in day.get("stop_ids",[]) if identity in stops]}
+                for day in candidate.get("days",[])]
+        self.store.event(state["run_id"],"preview","已按位置初步分天，正在核对交通、开放时间与门票",stage="candidates",days=days)
+
 
     async def coordinator_gate(self,state):
         answer = interrupt(pending_batch(state))

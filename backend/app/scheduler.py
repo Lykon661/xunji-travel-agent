@@ -547,6 +547,21 @@ def plan_trip(state, routes, windows, moves=None, preserved=None, exact_orders=N
                 results[original]["unplaced"] = [item for item in results[original]["unplaced"] if item["id"] != identity]
                 relocated.append({"id":identity,"from":original,"to":target})
     added = []
+    # 区域型地点（如攻略只写「长隆」，地图对应整个度假区）不拿来补位：同城另有已定位的候选，
+    # 名字包含它、对应另一个地图地点且相距 3 公里以内，补位只考虑这个更具体的地点。
+    # 只影响自动补位，Agent 和用户选的点不受影响。
+    def area_like(identity,stop):
+        name,here = (stop.get("name") or "").strip(),coordinates(stop.get("map_place"))
+        if len(name) < 2 or not here:
+            return False
+        for other_id,other in stops.items():
+            other_name,there = (other.get("name") or "").strip(),coordinates(other.get("map_place"))
+            if (other_id != identity and other.get("city") == stop.get("city") and not is_dining(other) and there
+                    and name in other_name and name != other_name and canonical_key(other) != canonical_key(stop)
+                    and distance(here,there) <= 3000):
+                return True
+        return False
+    areas = {identity for identity,stop in stops.items() if not is_dining(stop) and area_like(identity,stop)}
     occupied = {canonical_key(stops[i]) for result in results.values() for i in result["stop_ids"]}
     occupied.update(canonical_key(stops[i]) for day,ids in allocation.items() if day not in dates for i in ids if i in stops)
     addition_days = copy.deepcopy(_route_days(state))
@@ -597,7 +612,7 @@ def plan_trip(state, routes, windows, moves=None, preserved=None, exact_orders=N
             pool = []
             for identity,stop in stops.items():
                 if (stop.get("city") != window["city"] or is_dining(stop) or canonical_key(stop) in occupied | excluded_keys
-                        or identity in suppressed
+                        or identity in suppressed or identity in areas
                         or represented_ids([stop]) & excluded or (day_date,canonical_key(stop)) in declined_keys or identity in protected
                         or stop.get("assigned_date") not in {None,day_date} or not coordinates(stop.get("map_place"))
                         or optional_stop_issue(state,identity,day_date,addition_days)):

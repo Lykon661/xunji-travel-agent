@@ -32,6 +32,8 @@ class TripState(TypedDict, total=False):
     old_itinerary: dict
     old_requirements: dict
     stops: dict
+    # guide_analysis 提前定位成功的景点，discover 只复用其定位范围内的位置字段，用后清空（见 nodes/candidates.py prefetch_locations）。
+    prefetched_stops: dict
     weather: dict
     resource_retry_done: bool
     repair_round: int

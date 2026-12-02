@@ -1,4 +1,5 @@
 """规则检查、语义审查与规划失败处理。"""
+import asyncio
 import copy
 import logging
 from datetime import timedelta
@@ -173,7 +174,8 @@ class ReviewLoopNodes:
         return {"itinerary":plan,"unmet":[item.model_dump(mode="json") for item in collect(state,plan,report)],
                 "coordinator_resume":"review_gate"}
 
-    def refresh_duplicate_moves(self,state,original,dates):
+    async def refresh_duplicate_moves(self,state,original,dates):
+        """只删不补时重算相邻路段：沿用原路线或缓存，没有的按实际交通补查，查不到才按直线估算。"""
         known = route_moves(original)
         original_days = {day["date"]:day for day in original.get("days",[])}
         amap = getattr(self,"amap",None)
@@ -190,7 +192,7 @@ class ReviewLoopNodes:
                 continue
             old = original_days[day["date"]]
             old_visits = [item for item in old.get("activities",[]) if item.get("kind") == "visit"]
-            def movement(first,last):
+            async def movement(first,last):
                 if not first.get("name") or not last.get("name"):
                     return {}
                 move = known.get((day["date"],day["city"],first["name"],last["name"]))
@@ -211,17 +213,27 @@ class ReviewLoopNodes:
                             continue
                         return {**copy.deepcopy(candidate),"origin":first["name"],"destination":last["name"],
                                 "origin_place":copy.deepcopy(origin),"destination_place":copy.deepcopy(destination)}
+                if origin.get("location") and destination.get("location") and hasattr(self,"movement"):
+                    queried,_ = await self.movement(state,day["city"],first["name"],last["name"],origin,destination)
+                    if queried.get("minutes") is not None:
+                        return queried
                 return {**estimate_move(state,first,last),"origin":first["name"],"destination":last["name"],
                         "origin_place":copy.deepcopy(origin),"destination_place":copy.deepcopy(destination)}
             previous = {"name":day.get("start_place"),
                         "map_place":((old_visits[0].get("move_before") or {}).get("origin_place") if old_visits else None)}
             visits = [item for item in day.get("activities",[]) if item.get("kind") == "visit"]
+            legs = []
             for item in visits:
                 stop = {**item,"map_place":item.get("map_place") or state.get("stops",{}).get(item["id"],{}).get("map_place")}
-                item["move_before"] = movement(previous,stop)
+                legs.append((previous,stop))
                 previous = stop
-            day["return_move"] = movement(previous,{"name":day.get("end_place"),
-                "map_place":(old.get("return_move") or {}).get("destination_place")}) if visits else {}
+            if visits:
+                legs.append((previous,{"name":day.get("end_place"),
+                    "map_place":(old.get("return_move") or {}).get("destination_place")}))
+            moves = await asyncio.gather(*(movement(first,last) for first,last in legs))
+            for item,move in zip(visits,moves):
+                item["move_before"] = move
+            day["return_move"] = moves[-1] if visits else {}
             end = timestamp(visits[-1].get("end"),day["date"]) if visits else None
             move = day["return_move"]
             travel = move.get("minutes") if move.get("minutes") is not None else move.get("estimate_minutes",0)
@@ -280,7 +292,7 @@ class ReviewLoopNodes:
         except (ToolError,ValueError,KeyError) as exc:
             logger.warning("Duplicate repair kept the existing day without replacement: %s",exc)
             probe = copy.deepcopy(after_skip)
-            self.refresh_duplicate_moves(probe,original,dates)
+            await self.refresh_duplicate_moves(probe,original,dates)
         await self.query_ticket_prices(probe,probe["itinerary"],dates,missing_only=True)
         checked = {**probe,"duplicate_repair_dates":sorted(dates)}
         probe.update(await self.check(checked))
@@ -288,7 +300,7 @@ class ReviewLoopNodes:
                 probe["itinerary"],probe.get("stop_constraints"),probe["requirements"],probe["stops"],probe)):
             logger.warning("Duplicate replacement discarded because it would introduce a user requirement conflict")
             probe = copy.deepcopy(after_skip)
-            self.refresh_duplicate_moves(probe,original,dates)
+            await self.refresh_duplicate_moves(probe,original,dates)
             probe.update(await self.check({**probe,"duplicate_repair_dates":sorted(dates)}))
         unchanged = {day["date"]:day for day in original["days"] if day["date"] not in dates}
         probe["itinerary"]["days"] = [copy.deepcopy(unchanged.get(day["date"],day)) for day in probe["itinerary"]["days"]]

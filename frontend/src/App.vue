@@ -100,6 +100,8 @@ const taxiResult = ref<MapResult | null>(null)
 
 const doc = computed(() => selectedVersion.value ? versionDocuments.value[selectedVersion.value] : current.value?.document)
 const isRunning = computed(() => current.value?.run?.status === 'running' || busy.value)
+// 选点完成后后端先推送的每日景点；规划结束、出候选后由正式方案替代。
+const previewDays = computed(() => current.value?.run?.status === 'running' ? [...progress.value].reverse().find(item => item.kind === 'preview')?.days || [] : [])
 const isHistory = computed(() => selectedVersion.value > 0)
 const canEdit = computed(() => !!current.value && !isRunning.value && !isHistory.value)
 const itinerary = computed(() => doc.value?.itinerary)
@@ -772,6 +774,16 @@ onUnmounted(() => {events?.close();window.clearInterval(runPoll);window.removeEv
         :detail="connectionState || (current?.run?.status === 'running' ? progress[progress.length-1]?.message || '完成后会自动显示下一步。' : undefined)"
         compact
       />
+      <section v-if="previewDays.length" class="draft-preview" aria-live="polite">
+        <h2>初步分天</h2>
+        <p>交通、开放时间和门票还在核对，完成后可能微调。</p>
+        <ol>
+          <li v-for="day in previewDays" :key="day.date">
+            <strong>{{ day.date.slice(5) }} {{ day.city }}</strong>
+            <span>{{ day.stops.join('、') || '暂无游览安排' }}</span>
+          </li>
+        </ol>
+      </section>
 
       <WelcomeView v-if="!current" :busy="busy" @search="openGuideSearch" @create="newTrip" />
 

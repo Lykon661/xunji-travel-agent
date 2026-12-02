@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from ..adapters import ToolError
 from ..rules import resource_cost, ticket_price_quote, ticket_query_required, timestamp, walking_limit
-from ..store import now
+from ..store import Conflict, now
 from ..routing import coordinates, distance
 from ..resource_planning import chosen_hotel, comparison, same_resource, transport_issues
 from ..reviewing import quote_expiry
@@ -344,6 +344,48 @@ class ResourceNodes:
             warnings.append("住宿地段推荐暂未生成："+str(exc))
         return {"itinerary":itinerary,"warnings":list(dict.fromkeys(warnings))}
 
+    async def prefetch_tickets(self,state,visits):
+        """排程算出各天景点后、查询相邻路段的同时，先按「景点 + 游览日期」查门票，结果进入飞猪查询缓存。
+
+        门票只取决于景点和游览日期，与当天顺序无关；之后照常逐项查询，参数相同的命中缓存或等待同一查询。
+        景点后来被移到别的日期或未排入时不命中，按原流程查询。只是提速，不写入行程。
+        这里直接调用飞猪客户端，不经资源 Agent 的「必须对应行程活动」检查：查询对象只来自排程刚算出的景点，
+        结果只进缓存；运行被替换后立即停止。
+        """
+        if not self.flyai.availability()["ready"] or state.get("change",{}).get("refresh_resources") or state.get("change",{}).get("resource_ids"):
+            return
+        stops = state.get("stops",{})
+        targets = {}
+        for day_date,city,identity in visits:
+            stop = stops.get(identity)
+            if not stop or stop.get("product") or not ticket_query_required({**stop,"ticket_quote":ticket_price_quote(stop,None)}):
+                continue
+            place_name = (stop.get("map_place") or {}).get("name") or stop["name"]
+            aliases = [value for value in dict.fromkeys([stop["name"],*(stop.get("alias_names") or [])]) if value and value != place_name]
+            targets.setdefault((city,place_name,day_date),(aliases,stop.get("map_place")))
+        slots, stopped = asyncio.Semaphore(4), False
+        def current():
+            if not state.get("run_id") or not hasattr(self,"resource_agent"):
+                return True
+            try:
+                self.resource_agent.assert_current(state)
+                return True
+            except Conflict:
+                return False
+        async def query(key,aliases,place):
+            nonlocal stopped
+            async with slots:
+                if stopped or not current():
+                    stopped = True
+                    return
+                try:
+                    await self.flyai.ticket(state["trip_id"],*key,aliases=aliases,place=place)
+                except ToolError as exc:
+                    # 失败的不进缓存，留给正式查询按原流程重试并提示；配置或认证错误时其余也不再预查。
+                    if exc.code in {"flyai_config","flyai_auth","flyai_key","flyai_disabled","command_missing"}:
+                        stopped = True
+        await asyncio.gather(*(query(key,*value) for key,value in targets.items()))
+
     async def tickets(self,state):
         self.emit(state,"tickets","正在查询游览景点门票参考价，攻略明确免费的项目除外")
         itinerary = copy.deepcopy(state["itinerary"])
@@ -383,7 +425,8 @@ class ResourceNodes:
                         skip_quotes.add((day["date"],activity["id"]))
         if self.flyai.availability()["ready"]:
             ticket_cache, ticket_error, network_failures = {},None,0
-            slots, locks = asyncio.Semaphore(2),{}
+            # 飞猪 CLI 每次约 1.5 秒，各景点相互独立，4 个并发。
+            slots, locks = asyncio.Semaphore(4),{}
             network_codes = {"flyai_network","flyai_timeout","flyai_rate_limit","rate_limit"}
             configuration_codes = {"flyai_config","flyai_auth","flyai_key","flyai_disabled"}
             async def query(day,activity):

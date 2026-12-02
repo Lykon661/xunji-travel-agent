@@ -1,5 +1,7 @@
 """候选路线生成、评估与按用户意见修订。"""
+import asyncio
 import copy
+import logging
 from datetime import timedelta
 from uuid import uuid4
 
@@ -18,18 +20,99 @@ from ..day_clustering import ORDINARY_LOCATION_LIMIT, build_spatial_plan, reclus
 from ..scheduler import clear_system_defaults
 from ..assumptions import agent_payload
 from ..planning_repairs import change_dependencies, protected_stops
+from ..opening import prepare as prepare_opening
+
+PREFETCHED_FIELDS = ("map_place","map_candidates","map_selected_id","map_selected_by","map_issue","query_status")
 
 
 class CandidateNodes:
+    async def prefetch_locations(self,state):
+        """攻略 Agent 整理分组的同时，先定位选点阶段大概率要定位的景点。
+
+        discover 的定位范围 = 必去/锁定/固定日期 + 前 ORDINARY_LOCATION_LIMIT 个（各城首个、攻略分组前两个、其余按 ID 排序）。
+        「攻略分组」要等攻略 Agent 返回才知道，所以这里定位全部候选景点（多出的高德查询换来选点阶段不再等定位）。
+        结果单独返回，不改 stops：discover 仍按原规则算定位范围，只对范围内已提前定位成功的景点复用结果。
+        """
+        if ablation.disabled("clustering") or not state.get("stops"):
+            return {}
+        stops = state["stops"]
+        cities = state["requirements"].get("cities",[])
+        excluded = set(state.get("stop_constraints",{}).get("excluded",[])) | set(state["requirements"].get("excluded_stop_ids",[]))
+        suppressed = represented_stop_ids(state)
+        eligible = {identity:stop for identity,stop in stops.items() if not is_dining(stop)
+                    and not represented_ids([stop]) & excluded and identity not in suppressed}
+        required = (set(state.get("stop_constraints",{}).get("required",[])) | set(state["requirements"].get("required_stop_ids",[]))
+                    | set(state.get("locks",[])))
+        priority = {identity for identity,stop in eligible.items() if represented_ids([stop]) & required or stop.get("assigned_date")}
+        city_anchors = [next((identity for identity in sorted(eligible) if eligible[identity]["city"] == city),None) for city in cities]
+        ordered = [identity for identity in dict.fromkeys([*city_anchors,*sorted(eligible)])
+                   if identity and identity not in priority and not coordinates(eligible[identity].get("map_place"))]
+        targets = [*sorted(priority),*ordered,*(identity for identity,stop in stops.items() if stop.get("source_kind") == "user")]
+        targets = {identity:copy.deepcopy(stops[identity]) for identity in dict.fromkeys(targets) if not coordinates(stops[identity].get("map_place"))}
+        if not targets:
+            return {}
+        located = await self.locate_stops(state,targets)
+        return {identity:located[identity] for identity in targets if identity in located and coordinates(located[identity].get("map_place"))}
+
     async def discover(self,state):
         defaults = clear_system_defaults(state)
         state = {**state,**defaults}
-        result = {**defaults,**await self._discover(state)}
+        background = {}
+        try:
+            result = {**defaults,**await self._discover(state,background)}
+        except BaseException:
+            if "task" in background:
+                background["task"].cancel()
+                await asyncio.gather(background["task"],return_exceptions=True)
+            raise
+        if "task" in background:
+            try:
+                dining = await background["task"]
+            except Exception as exc:
+                # 只是提速：失败时 activities 照常定位餐厅。
+                logging.getLogger(__name__).warning("Dining prefetch skipped: %s",type(exc).__name__)
+                dining = {}
+            for identity,place in dining.items():
+                stop = result.get("stops",{}).get(identity)
+                if stop and is_dining(stop) and not coordinates(stop.get("map_place")) \
+                        and (stop.get("city"),stop.get("name")) == (place.get("city"),place.get("name")):
+                    result["stops"][identity] = {**{key:value for key,value in stop.items() if key != "map_issue"},
+                                                 **{key:copy.deepcopy(place[key]) for key in PREFETCHED_FIELDS if key in place}}
         result.setdefault("unmet",[])
-        return {**result,"agent_unmet":[*state.get("coordinator_deferred_unmet",[]),*result["unmet"]],
+        if result.get("candidates"):
+            self.emit_preview(state,result["candidates"][0],result.get("stops",state.get("stops",{})))
+        # 提前定位结果只用于本次选点；之后重新选点时按当时的定位状态重新计算。
+        return {**result,"prefetched_stops":{},"agent_unmet":[*state.get("coordinator_deferred_unmet",[]),*result["unmet"]],
                 "coordinator_deferred_unmet":[],"coordinator_resume":"assess"}
 
-    async def _discover(self,state):
+    async def prefetch_dining(self,state,stops):
+        """定位本次各城市的攻略餐厅，并解析已定位地点的营业时间。
+
+        范围与 activities 首次定位餐厅时相同（不依赖行程 Agent 选了哪些景点）；营业时间按原文缓存，
+        activities 再解析时直接命中。只返回定位成功的餐厅。
+        """
+        cities = set(state["requirements"].get("cities",[]))
+        excluded = set(state.get("stop_constraints",{}).get("excluded",[]))
+        targets = {identity:copy.deepcopy(stop) for identity,stop in stops.items() if is_dining(stop) and stop.get("city") in cities
+                   and identity not in excluded and not coordinates(stop.get("map_place"))}
+        req = Requirements.model_validate(state["requirements"])
+        dates = [(req.start_date+timedelta(days=offset)).isoformat() for offset in range((req.end_date-req.start_date).days+1)]
+        known = {identity:copy.deepcopy(stop) for identity,stop in stops.items() if stop.get("city") in cities
+                 and identity not in excluded and (coordinates(stop.get("map_place")) or not is_dining(stop))}
+        # 营业时间解析（模型）与餐厅定位（高德）同时进行：已定位地点用地图营业时间，未定位景点先解析攻略原文
+        # （之后定位到的地图没有营业时间时沿用）；新定位的餐厅随后单独解析。
+        opening = asyncio.ensure_future(prepare_opening(self.models,self.store,state,known,dates))
+        try:
+            located = await self.locate_stops(state,targets) if targets else {}
+        except BaseException:
+            opening.cancel()
+            await asyncio.gather(opening,return_exceptions=True)
+            raise
+        located = {identity:stop for identity,stop in located.items() if identity in targets and coordinates(stop.get("map_place"))}
+        await asyncio.gather(opening,prepare_opening(self.models,self.store,state,copy.deepcopy(located),dates))
+        return located
+
+    async def _discover(self,state,background=None):
         enabled = not ablation.disabled("clustering")
         chosen = {s["id"]:s for s in self.selected_sources(state["trip_id"],state["selected_source_ids"])}
         stale_geography = any(source.get("extraction_version") in {1,2,3} for source in chosen.values())
@@ -81,6 +164,14 @@ class CandidateNodes:
             anchors = [identity for identity in dict.fromkeys([*city_anchors,*grouped,*eligible]) if identity and identity not in priority]
             pool = list(dict.fromkeys([*sorted(priority),*list(dict.fromkeys(anchors))[:24]]))
         pool = list(dict.fromkeys([*pool,*(identity for identity,stop in stops.items() if stop.get("source_kind") == "user")]))
+        # 攻略 Agent 运行时已定位成功的景点直接复用位置字段，其余照常定位；定位范围与不提前定位时相同。
+        prefetched = state.get("prefetched_stops") or {}
+        for identity in pool:
+            place = prefetched.get(identity,{})
+            if not coordinates(stops[identity].get("map_place")) and coordinates(place.get("map_place")) \
+                    and (place.get("city"),place.get("name")) == (stops[identity].get("city"),stops[identity].get("name")):
+                stops[identity] = {**{key:value for key,value in stops[identity].items() if key != "map_issue"},
+                                   **{key:copy.deepcopy(place[key]) for key in PREFETCHED_FIELDS if key in place}}
         located = await self.locate_stops(state,{identity:stops[identity] for identity in pool if not coordinates(stops[identity].get("map_place"))})
         stops = canonicalize_stops({identity:with_visit_defaults(located.get(identity,stop)) for identity,stop in stops.items()})
         if enabled:
@@ -89,6 +180,9 @@ class CandidateNodes:
         clarification_ids = {i for i in clarification_ids if not is_dining(stops[i])}
         if clarification := self.place_clarification(stops,clarification_ids):
             return {"stops":stops,"selected_route":{},**clarification}
+        if enabled and background is not None:
+            # 行程 Agent 选点期间，后台定位餐厅并解析营业时间（activities 原本要在选点后才做）。
+            background["task"] = asyncio.ensure_future(self.prefetch_dining(state,copy.deepcopy(stops)))
         weather = await self.weather_context(state)
         parsed_guides = [{"id":s["id"],"title":s["title"],"likes":s.get("likes",0),"favorites":s.get("favorites",0),
                          "published_at":s.get("published_at"),"guide":{key:value for key,value in s["extraction"].items() if key != "stops"}}

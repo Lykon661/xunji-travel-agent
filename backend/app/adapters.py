@@ -227,37 +227,42 @@ class Models:
 
 async def process(args: list[str], cwd: Path | None = None, timeout: int = 60, env: dict | None = None) -> tuple[int, str, str]:
     child_env = {**os.environ, "PYTHONUTF8":"1", "PYTHONIOENCODING":"utf-8", **(env or {})}
-    try:
-        p = await asyncio.create_subprocess_exec(*args, cwd=cwd, env=child_env,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except OSError as exc:
-        raise ToolError("command_missing", "外部程序无法启动，请检查可执行文件路径和依赖安装") from exc
-
-    async def limited(stream):
-        data = bytearray()
-        while chunk := await stream.read(65536):
-            if len(data) < 12 * 1024 * 1024:
-                data.extend(chunk[:12 * 1024 * 1024 - len(data)])
-        return data.decode("utf-8", errors="replace")
-
-    async def collect():
-        stdout, stderr = await asyncio.gather(limited(p.stdout), limited(p.stderr))
-        await p.wait()
-        return p.returncode, stdout, stderr
-
-    try:
-        return await asyncio.wait_for(collect(), timeout=timeout)
-    except BaseException:
-        if p.returncode is None:
+    # Windows 上启动 node 子进程（飞猪 CLI）本身约 0.5 秒且会阻塞调用线程；放到线程里启动和读取，
+    # 事件循环不被卡住，高德、模型等并发请求照常进行，多个子进程也能同时启动。
+    def kill(p):
+        if p.poll() is None:
             if os.name == "nt":
-                killer = await asyncio.create_subprocess_exec("taskkill", "/PID", str(p.pid), "/T", "/F",
-                         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                await killer.wait()
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             else:
                 p.kill()
-            await p.wait()
+
+    spawn = asyncio.ensure_future(asyncio.to_thread(subprocess.Popen, args, cwd=cwd, env=child_env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
+    try:
+        p = await asyncio.shield(spawn)
+    except OSError as exc:
+        raise ToolError("command_missing", "外部程序无法启动，请检查可执行文件路径和依赖安装") from exc
+    except asyncio.CancelledError:
+        # 取消发生在启动线程里时，进程仍会被创建；等它创建完再结束，不留下无人管理的子进程。
+        started = (await asyncio.gather(spawn, return_exceptions=True))[0]
+        if isinstance(started, subprocess.Popen):
+            await asyncio.to_thread(kill, started)
+            await asyncio.to_thread(started.communicate)
+        raise
+
+    def limited(data):
+        return (data or b"")[:12 * 1024 * 1024].decode("utf-8", errors="replace")
+
+    reader = asyncio.ensure_future(asyncio.to_thread(p.communicate))
+    try:
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(reader), timeout=timeout)
+        return p.returncode, limited(stdout), limited(stderr)
+    except BaseException:
+        await asyncio.to_thread(kill, p)
+        # 进程结束后读取线程随之返回，避免遗留线程和管道。
+        await asyncio.gather(reader, return_exceptions=True)
         raise
 
 
@@ -623,12 +628,17 @@ def flyai_failure(detail: str) -> tuple[str,str]:
     return "flyai_failed","飞猪查询失败，脱敏诊断已保留，请查看具体提示后重试"
 
 
+# 飞猪接口有频率限制：并发启动时容易返回 flyai_rate_limit。各次 CLI 调用之间至少间隔这么多秒（全局共用）。
+FLYAI_INTERVAL = 0.6
+
+
 class FlyAI:
     def __init__(self, store):
         self.store = store
         self.config_path = settings.data / "flyai-config.json"
         self.api_key = settings.flyai_key.strip()
         self.cache = AdapterCache(ttl=600)
+        self.inflight = {}
         if self.config_path.is_file():
             self.api_key = json.loads(self.config_path.read_text(encoding="utf-8"))["api_key"]
 
@@ -694,7 +704,33 @@ class FlyAI:
             return {"ready":False,"message":str(exc)}
         return {"ready":True,"message":"API Key 已配置，查询组件已就绪，实际权限和库存待查询"}
 
+    async def pace(self):
+        if not hasattr(self,"pace_lock"):
+            self.pace_lock, self.next_call = asyncio.Lock(), 0.0
+        async with self.pace_lock:
+            wait = self.next_call-monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self.next_call = monotonic()+FLYAI_INTERVAL
+
     async def search(self, trip_id: str, kind: str, context: dict, flags: dict, fresh: bool = False) -> dict:
+        # 相同参数的查询正在进行时（如门票预查与正式查询重叠）等它结束再读缓存，不再启动第二个飞猪进程。
+        key = dump([trip_id,kind,context,flags])
+        if not hasattr(self,"inflight"):
+            self.inflight = {}
+        leader = self.inflight.get(key)
+        if leader is not None and not fresh:
+            await asyncio.wait({leader})
+            return await self._search(trip_id,kind,context,flags,fresh=False)
+        task = asyncio.ensure_future(self._search(trip_id,kind,context,flags,fresh=fresh))
+        self.inflight[key] = task
+        try:
+            return await task
+        finally:
+            if self.inflight.get(key) is task:
+                del self.inflight[key]
+
+    async def _search(self, trip_id: str, kind: str, context: dict, flags: dict, fresh: bool = False) -> dict:
         request = {"kind":kind,**flags}
         def record(result):
             identity = self.store.query(trip_id,"flyai",request,result)
@@ -729,6 +765,7 @@ class FlyAI:
                 args += ["--" + key,str(value)]
         env = dict(os.environ)
         env["FLYAI_API_KEY"] = self.api_key
+        await self.pace()
         try:
             code, out, stderr = await process(args,timeout=75,env=env)
         except TimeoutError as exc:
@@ -870,6 +907,13 @@ class FlyAI:
                 "note":"免费；飞猪标记基础参观免费" if free else "" if price is None else "飞猪参考价，适用票种与人数需核对" if price_date == day_date else "飞猪参考价；报价日期未提供，按起价估算" if not price_date else "飞猪参考价；报价日期与游览日期不同，按起价估算"})
 
 
+# 高德 Web 服务按「单个接口」限 QPS；个人 Key 常见上限约 3 次/秒，因此每个接口默认约 0.36 秒发出一个请求。
+AMAP_BASE_INTERVAL = 0.36
+AMAP_MAX_INTERVAL = 2.0
+AMAP_RECOVER_AFTER = 8
+AMAP_LANE_SLOTS = 3
+
+
 class Amap:
     def __init__(self, store):
         self.store = store
@@ -877,10 +921,7 @@ class Amap:
         self.config_path = settings.data / "amap-config.json"
         self.api_key = settings.amap_key
         self.batch_state = ContextVar("amap_batch", default=None)
-        self.request_slots = asyncio.Semaphore(3)
-        self.request_interval = 0.0
-        self.next_request_at = 0
-        self.rate_limited_until = 0
+        self.lanes = {}
         self.quota_blocked_until = 0
         if self.config_path.is_file():
             self.api_key = json.loads(self.config_path.read_text(encoding="utf-8"))["api_key"]
@@ -905,10 +946,8 @@ class Amap:
             temporary.unlink(missing_ok=True)
         self.api_key = key
         self.cache.clear()
-        self.rate_limited_until = 0
+        self.lanes = {}
         self.quota_blocked_until = 0
-        self.request_interval = 0.0
-        self.next_request_at = 0
         return self.public()
 
     @asynccontextmanager
@@ -989,6 +1028,21 @@ class Amap:
             state["ready"].set()
 
     async def call(self, trip_id: str, tool: str, args: dict) -> dict:
+        # 并发路线查询里同一请求可能同时出现多次：只真正发一次，其余等待同一结果。
+        key = (trip_id,tool,json.dumps(args,sort_keys=True,default=str))
+        inflight = self.__dict__.setdefault("inflight",{})
+        if key in inflight:
+            return copy.deepcopy(await asyncio.shield(inflight[key]))
+        task = asyncio.ensure_future(self._call(trip_id,tool,args))
+        inflight[key] = task
+        try:
+            # 发起者被取消时一并取消请求；等待同一结果的调用属于同一旅行，会一起结束。
+            return copy.deepcopy(await task)
+        finally:
+            if inflight.get(key) is task:
+                inflight.pop(key,None)
+
+    async def _call(self, trip_id: str, tool: str, args: dict) -> dict:
         hours = 24 if tool in {"maps_direction_walking","maps_direction_transit_integrated","maps_direction_driving","maps_bicycling"} else 168 if tool in {
             "maps_text_search","maps_search_detail","maps_around_search","maps_geo","maps_regeocode"} else None
         if hours and hasattr(self.store,"amap_result"):
@@ -1001,9 +1055,7 @@ class Amap:
         state = self.batch_state.get()
         if state is None:
             async with self.batch():
-                return await self.call(trip_id,tool,args)
-        if not hasattr(self,"request_slots"):
-            self.request_slots = asyncio.Semaphore(3)
+                return await self._call(trip_id,tool,args)
         attempted = False
         try:
             if state["failed"]:
@@ -1065,27 +1117,36 @@ class Amap:
         self.cache[("evidence",trip_id,tool,json.dumps(args,sort_keys=True,default=str))] = record_id
         return payload
 
+    def lane(self, tool):
+        """高德按「账号/Key + 单个接口」计 QPS（10020/10021），所以每个接口单独限速，互不排队。"""
+        lanes = self.__dict__.setdefault("lanes",{})
+        if tool not in lanes:
+            lanes[tool] = {"slots":asyncio.Semaphore(AMAP_LANE_SLOTS),"interval":AMAP_BASE_INTERVAL,
+                           "next_at":0.0,"cooldown_until":0.0,"streak":0}
+        return lanes[tool]
+
     async def paced_tool_call(self, trip_id, state, tool, arguments):
+        lane = self.lane(tool)
         for attempt in range(3):
             while True:
-                # Share three in-flight slots across trips; cooldown never occupies a slot.
-                async with self.request_slots:
+                # Cooldown and pacing never occupy a slot; each interface has its own slots and clock.
+                async with lane["slots"]:
                     if monotonic() < getattr(self,"quota_blocked_until",0):
                         raise self.quota_error
                     if state["failed"]:
                         raise state.get("error") or ToolError("amap_failed","本轮地图连接已失效，已有依据已保留")
                     if state["calls"] >= 300:
                         raise ToolError("amap_limit","本轮地图查询达到300次上限，剩余信息待确认")
-                    delay = max(getattr(self,"next_request_at",0),getattr(self,"rate_limited_until",0))-monotonic()
+                    delay = max(lane["next_at"],lane["cooldown_until"])-monotonic()
                     if delay > 120:
                         raise ToolError("amap_rate_limit","高德要求较长冷却，本轮未继续请求；已有路线已保留，请稍后继续")
                     if delay <= 0:
-                        interval = getattr(self,"request_interval",0.0)
+                        interval = lane["interval"]
                         state["calls"] += 1
                         call_number = state["calls"]
                         started = now()
-                        # No await between checking the shared clock and reserving a start.
-                        self.next_request_at = monotonic()+interval
+                        # No await between checking the lane clock and reserving a start.
+                        lane["next_at"] = monotonic()+interval
                         try:
                             async with asyncio.timeout(45):
                                 result = await state["session"].call_tool(tool,arguments=arguments)
@@ -1099,8 +1160,12 @@ class Amap:
                             failure = self.response_error(payload,text,result.isError)
                             if failure:
                                 raise failure
+                            lane["streak"] += 1
+                            if lane["streak"] >= AMAP_RECOVER_AFTER and lane["interval"] > AMAP_BASE_INTERVAL:
+                                # 限流是暂时的：连续成功后逐步提速，不让一次限流拖慢之后所有查询。
+                                lane["interval"],lane["streak"] = max(AMAP_BASE_INTERVAL,round(lane["interval"]*0.7,3)),0
                             if attempt and not result.isError:
-                                self.throttle_notice(trip_id,f"高德请求已恢复，最多3个并发，按至少{self.request_interval:g}秒间隔查询；已有行程保留")
+                                self.throttle_notice(trip_id,f"高德请求已恢复，该接口按至少{lane['interval']:g}秒间隔查询；已有行程保留")
                             return result,{"request_started_at":started,"attempt":attempt+1,"round_calls":call_number,"interval_seconds":interval}
                         except asyncio.CancelledError:
                             raise
@@ -1116,12 +1181,12 @@ class Amap:
                                 self.quota_error = error
                             if error.code != "amap_rate_limit":
                                 raise error from None
+                            lane["streak"] = 0
                             # 同一批并发请求被一起拒绝只算一次限流：只有按当前间隔发出的请求才继续降频。
-                            current_interval = getattr(self,"request_interval",0.0)
-                            if interval >= current_interval:
-                                self.request_interval = min(2.0,max(0.5,current_interval*2))
+                            if interval >= lane["interval"]:
+                                lane["interval"] = min(AMAP_MAX_INTERVAL,max(AMAP_BASE_INTERVAL*2,lane["interval"]*2))
                             delay = max(float(getattr(error,"retry_after",0)),65 if getattr(error,"window_limited",False) else 5*(2**attempt))
-                            self.rate_limited_until = max(getattr(self,"rate_limited_until",0),monotonic()+delay)
+                            lane["cooldown_until"] = max(lane["cooldown_until"],monotonic()+delay)
                             logging.getLogger(__name__).warning("AMap throttled: tool=%s details=%s retry=%s wait_seconds=%s",tool,details,attempt+1,delay)
                             if attempt == 2 or state["failed"] or delay > 120:
                                 reason = "已降低频率并重试两次仍受限" if attempt == 2 else "高德要求较长冷却或本轮会话已失效"
@@ -1129,7 +1194,7 @@ class Amap:
                                 suffix = f"（错误码 {provider_code}）" if provider_code else ""
                                 stopped = ToolError("amap_rate_limit",reason+"，本轮后续查询已暂停；已有路线已保留"+suffix)
                                 stopped.diagnostic = {**getattr(error,"diagnostic",{}),"attempts":attempt+1,
-                                                      "cooldown_seconds":delay,"interval_seconds":self.request_interval}
+                                                      "cooldown_seconds":delay,"interval_seconds":lane["interval"]}
                                 raise stopped from None
                             self.throttle_notice(trip_id,f"高德请求频率受限，等待约{math.ceil(delay)}秒后重试（{attempt+1}/2）；已有行程保留")
                         break

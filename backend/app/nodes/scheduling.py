@@ -1,4 +1,6 @@
 """地点定位、逐日排序、移动方式、时间窗与每日路线刷新。"""
+import asyncio
+import contextvars
 import copy
 import logging
 import re
@@ -22,6 +24,10 @@ from ..assumptions import visible_text
 from ..actions import _route_days, execute
 from ..coordinator import _record_defaults
 from ..planning_repairs import protected_stops
+
+
+# 本次 activities 调用里的门票预查任务：排程第一次算出各天景点时启动，activities 结束前收尾。
+TICKET_PREFETCH = contextvars.ContextVar("ticket_prefetch",default=None)
 
 
 class SchedulingNodes:
@@ -177,9 +183,16 @@ class SchedulingNodes:
             if "driving" in modes and "driving" not in order:
                 order.append("driving")
             routes, errors, failure_codes = [],[],[]
+            prefetched = {}
+            if mode == "public" and meters >= 700 and order[:2] == ["walking","transit"]:
+                # 700 米以上步行和公交都要查，两者同时发出；结果仍按原顺序取舍。
+                prefetched = dict(zip(order[:2],await asyncio.gather(
+                    *(self.amap.route(state["trip_id"],city,origin,destination,allowed) for allowed in order[:2]),return_exceptions=True)))
             for allowed in order:
                 try:
-                    result = await self.amap.route(state["trip_id"],city,origin,destination,allowed)
+                    result = prefetched[allowed] if allowed in prefetched else await self.amap.route(state["trip_id"],city,origin,destination,allowed)
+                    if isinstance(result,BaseException):
+                        raise result
                     if result.get("minutes") is not None:
                         routes.append(result)
                         if mode == "public" and meters < 700 and allowed == "walking" and (not fewer_walks or result["minutes"] <= 15):
@@ -259,6 +272,14 @@ class SchedulingNodes:
     async def code_schedule(self,state,routes,windows,preserved,exact_orders=None):
         moves = {}
         async def hydrate(result,budget=None):
+            holder = TICKET_PREFETCH.get()
+            # 修复轮次的门票沿用 10 分钟内的报价，不需要预查。
+            if holder is not None and "task" not in holder and hasattr(self,"prefetch_tickets") and not state.get("repair_only"):
+                # 门票只看景点和日期：第一次算出各天景点时就在后台查，与下面的路段查询同时进行。
+                holder["task"] = asyncio.ensure_future(self.prefetch_tickets(state,[(day_date,windows[day_date]["city"],identity)
+                    for day_date,day in result["days"].items() for identity in day["stop_ids"]]))
+            # 先收集要查的路段，再并发查询；同一路段只查一次，结果按原顺序写回，与逐段查询等价。
+            pending = []
             for day_date,day in result["days"].items():
                 window = windows[day_date]
                 tail = window["tail"]
@@ -277,20 +298,33 @@ class SchedulingNodes:
                     return stop["name"],stop.get("map_place")
                 for first,last in legs:
                     key = (day_date,first,last)
-                    if key in moves:
-                        continue
+                    if key not in moves:
+                        pending.append((key,window,endpoint(first),endpoint(last)))
+            while pending:
+                leaders,waiting,exhausted = {},[],False
+                for item in pending:
+                    key,window,_,_ = item
+                    _,first,last = key
                     known = next((move for (_,a,b),move in moves.items()
                                   if a == first and b == last and reusable_move(window,first,last,move)),None)
                     if known is not None:
                         moves[key] = copy.deepcopy(known)
-                        continue
-                    if budget is not None:
-                        if budget[0] <= 0:
-                            return False
-                        budget[0] -= 1
-                    origin,origin_place = endpoint(first)
-                    destination,destination_place = endpoint(last)
-                    moves[key],_ = await self.movement(state,window["city"],origin,destination,origin_place,destination_place)
+                    elif (first,last) in leaders:
+                        waiting.append(item)
+                    elif budget is not None and budget[0] <= 0:
+                        exhausted = True
+                        break
+                    else:
+                        if budget is not None:
+                            budget[0] -= 1
+                        leaders[(first,last)] = item
+                queried = await asyncio.gather(*(self.movement(state,window["city"],origin[0],destination[0],origin[1],destination[1])
+                                                 for _,window,origin,destination in leaders.values()))
+                for (key,_,_,_),(move,_) in zip(leaders.values(),queried):
+                    moves[key] = move
+                if exhausted:
+                    return False
+                pending = waiting
             return True
 
         async def settle(result,max_leg_minutes=None,preserve_all=False,budget=None):
@@ -461,6 +495,28 @@ class SchedulingNodes:
             "reason":reason,"alternatives":alternatives}))
 
     async def activities(self,state):
+        holder = {}
+        token = TICKET_PREFETCH.set(holder)
+        try:
+            result = await self._activities(state)
+        except BaseException:
+            if holder.get("task"):
+                holder["task"].cancel()
+                await asyncio.gather(holder["task"],return_exceptions=True)
+            raise
+        finally:
+            TICKET_PREFETCH.reset(token)
+        if holder.get("task"):
+            # 正式门票查询通常已等到同一批结果；最多再等 15 秒，没查完的交给 tickets 按原流程查询。
+            done,_ = await asyncio.wait({holder["task"]},timeout=15)
+            if not done:
+                holder["task"].cancel()
+            outcome = (await asyncio.gather(holder["task"],return_exceptions=True))[0]
+            if isinstance(outcome,Exception):
+                logging.getLogger(__name__).warning("Ticket prefetch skipped: %s",type(outcome).__name__)
+        return result
+
+    async def _activities(self,state):
         self.emit(state,"activities","正在结合天气、地图位置与允许的交通方式细化每日安排")
         repair_dates = set(state.get("change",{}).get("dates",[])) if state.get("repair_only") else None
         if repair_dates == set():
@@ -515,7 +571,20 @@ class SchedulingNodes:
                     self.amap.cache[(state["trip_id"],entry["city"],hotel["name"])] = hotel["map_place"]
                 else:
                     locatable["hotel:"+entry["city"]] = {"name":hotel["name"],"city":entry["city"],"evidence":{"address":hotel.get("address")}}
-        located = await self.locate_stops(state,locatable) if locatable else {}
+        # 景点已在选点阶段定位：其营业时间由模型解析，与餐厅定位（高德）同时进行。
+        # 解析结果按原文缓存，下方 prepare_opening 命中缓存，只需再解析新定位的餐厅。
+        dates = [day["date"] for day in state["selected_route"]["days"]]
+        excluded = set(state.get("stop_constraints",{}).get("excluded",[]))
+        located_sights = {identity:copy.deepcopy(stop) for identity,stop in state["stops"].items() if stop.get("city") in route_cities
+                          and identity not in excluded and coordinates(stop.get("map_place"))}
+        opening = asyncio.ensure_future(prepare_opening(self.models,self.store,state,located_sights,dates))
+        try:
+            located = await self.locate_stops(state,locatable) if locatable else {}
+        except BaseException:
+            opening.cancel()
+            await asyncio.gather(opening,return_exceptions=True)
+            raise
+        await opening
         stops = canonicalize_stops({identity:located.get(identity,stop) for identity,stop in state["stops"].items()})
         weather = state.get("weather",{}) if repair_dates is not None else await self.weather_context(state)
         state = {**state,"stops":stops,"weather":weather}
@@ -539,7 +608,7 @@ class SchedulingNodes:
                     _record_defaults(state,before,[action],alternatives)
         candidate_pool = {identity:stop for identity,stop in stops.items() if stop.get("city") in route_cities
                           and identity not in state.get("stop_constraints",{}).get("excluded",[])}
-        await prepare_opening(self.models,self.store,state,candidate_pool,[day["date"] for day in state["selected_route"]["days"]])
+        await prepare_opening(self.models,self.store,state,candidate_pool,dates)
         if clarification := await self.resolve_hubs(state,state["itinerary"]):
             state["unmet"] = [*state.get("unmet",[]),*clarification["unmet"]]
         req, itinerary = state["requirements"],copy.deepcopy(state["itinerary"])

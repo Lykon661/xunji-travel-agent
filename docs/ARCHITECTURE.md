@@ -36,11 +36,11 @@ FastAPI (backend/app/main.py)
 | [nodes/candidates.py](../backend/app/nodes/candidates.py) | `discover`（行程 Agent 选点 + 代码重新分天）/ `assess` / `revise_candidate` 与受影响范围计算 |
 | [opening.py](../backend/app/opening.py) | 把高德营业时间解析成按日期的 `open/closed/unknown`、时段和停止入场时刻 |
 | [day_clustering.py](../backend/app/day_clustering.py) | 代码按位置分天：`build_spatial_plan`（各城天数、每日容量、固定日期）、`recluster_candidate`（对行程 Agent 选中的景点重新分天） |
-| [scheduler.py](../backend/app/scheduler.py) | 纯代码排程：`plan_day`（当天顺序与时刻）、`plan_trip`（移日、补位）、`long_leg_candidates`（长路段调换） |
+| [scheduler.py](../backend/app/scheduler.py) | 纯代码排程：`plan_day`（当天顺序与时刻）、`plan_trip`（移日、补位；补位跳过区域型地点，如名字被附近另一个已定位候选包含的「长隆」）、`long_leg_candidates`（长路段调换） |
 | [nodes/scheduling.py](../backend/app/nodes/scheduling.py) | `activities` / `code_schedule`（按选定顺序查高德真实交通、去点后重排、长路段修正）/ `movement`（步行与公交选择）/ `window` / `refresh_day_routes` |
 | [nodes/resources.py](../backend/app/nodes/resources.py) | `transport` / `hotels` / `tickets`、`query_ticket_prices`（飞猪门票，并发与重试）、`refresh_expired_resources` |
 | [nodes/locations.py](../backend/app/nodes/locations.py) | `locate_stops`（高德定位与同名地点澄清）、天气上下文 |
-| [nodes/review_loop.py](../backend/app/nodes/review_loop.py) | `check` / `audit` / `assess_result` / `repair_review_duplicates`（核实重复后删一补一）/ `review_gate` / `review_result` / `planning_failed` |
+| [nodes/review_loop.py](../backend/app/nodes/review_loop.py) | `check` / `audit` / `assess_result` / `repair_review_duplicates`（核实重复后删一补一；补不上时只删不补，新形成的相邻路段补查高德，查不到才按直线估算）/ `review_gate` / `review_result` / `planning_failed` |
 | [nodes/coordinating.py](../backend/app/nodes/coordinating.py) · [coordinator.py](../backend/app/coordinator.py) · [tradeoffs.py](../backend/app/tradeoffs.py) | 主理人：收集用户硬要求未满足项、由代码模拟生成取舍题、执行回答、记录可撤回的回答快照 |
 
 把全部 `interrupt()` 留在 `planner.py`，是为了在一个文件里就能看清「流程会在哪里停下来等用户」。
@@ -98,11 +98,11 @@ flowchart TD
 
 - **coordinate**：读取需求和用户消息；修改请求由模型解析为 `ChangeRequest`（影响哪些城市、日期、资源）。不是 Agent，只是一次结构化抽取。
 - **prepare_guides**：解析所选攻略的正文和图片，产出带证据的地点池 `stops`。
-- **guide_analysis**：GuideAgent 整理区域分组、必去/排除和时长线索。
+- **guide_analysis**：GuideAgent 整理区域分组、必去/排除和时长线索。同时提前做高德定位（`prefetch_locations`）：discover 的定位范围里「攻略分组前两个景点」要等攻略 Agent 返回才知道，所以这里定位全部候选景点（不含餐厅），结果单独存在 `prefetched_stops`。discover 仍按原规则算定位范围，只复用范围内已定位成功的位置字段，其余照常定位；提前定位失败不影响流程。
 - **discover**：RouteAgent 调用一次，只选整趟要去的景点、估计缺失的游玩时长、给出优先级；分天前先给选中但还没坐标的景点查高德坐标，再由代码 `recluster_candidate` 按位置、每日容量、固定日期和闭馆信息重新分天。消融开关 `no_clustering` 恢复由 RouteAgent 自行分日。
 - **assess**：对初案依次执行 `transport → hotels → activities → tickets → check`，然后由检验 Agent 做语义审查（见下）。
-- **activities**：代码排程。`plan_trip` 按估计交通（直线距离换算）为每天求可行的最短顺序，放不下的普通景点按优先级移到最近的一天或省略；`code_schedule` 只对选定顺序的相邻路段查高德，按真实耗时重算时刻，去点后重新排序，并在相邻路段过长时尝试与其他日期调换景点（只在最长路段变短且总交通不增加时采用）。步行不超过 25 分钟且不比公交慢 5 分钟以上时选步行。到达/出发的车站、机场会先固定到一个高德 POI，无法唯一确定时出一道「选择航站楼/进出站口」的题，回答记入 `decision_history` 并复用。
-- **tickets**：除餐饮外的游览景点都查飞猪门票；收费景点按参考价和人数计入预算，飞猪标为收费但没有在售价格时再用关键词搜索门票商品查价。
+- **activities**：代码排程。先定位餐厅，同时由模型解析已定位景点的营业时间（`opening.prepare` 按原文缓存，每组至多 6 条原文并发解析，之后只补解析新定位的餐厅）。`plan_trip` 按估计交通（直线距离换算）为每天求可行的最短顺序，放不下的普通景点按优先级移到最近的一天或省略；`code_schedule` 只对选定顺序的相邻路段查高德（各路段并发查询，同一路段只查一次），按真实耗时重算时刻，去点后重新排序，并在相邻路段过长时尝试与其他日期调换景点（只在最长路段变短且总交通不增加时采用）。步行不超过 25 分钟且不比公交慢 5 分钟以上时选步行。到达/出发的车站、机场会先固定到一个高德 POI，无法唯一确定时出一道「选择航站楼/进出站口」的题，回答记入 `decision_history` 并复用。
+- **tickets**：除餐饮外的游览景点都查飞猪门票；收费景点按参考价和人数计入预算，飞猪标为收费但没有在售价格时再用关键词搜索门票商品查价。门票只取决于景点和游览日期：`code_schedule` 第一次算出各天景点时就在后台按「景点 + 日期」预查（`prefetch_tickets`），与路段查询同时进行，正式查询命中缓存；景点被换到别的日期时按原流程重查。预查直接调用飞猪客户端、不经资源 Agent 的「必须对应行程活动」检查（对象只来自排程刚算出的景点，结果只进缓存），运行被替换后立即停止；修复轮次沿用 10 分钟内的报价，不预查。
 - **coordinator**：收集用户硬要求未满足的项（必去/想去没排进、包含排除地点、预约时刻冲突、已选班次冲突、超预算、没有逐日草稿），交给 `tradeoffs.py` 模拟每个选项的真实结果后出题；CoordinatorAgent 只写标题、说明和推荐理由。没有可出的题时进入 `blocked_plan`。
 - **interpret_answer**：执行回答对应的动作并局部重排；自由回答由 CoordinatorAgent 理解后先请用户确认。每次回答都另存答题前的方案快照（`decision_snapshots`，不进入模型输入，也不返回前端），供 `reopen_decision` 撤回重答。
 - **transport**：按城市顺序生成城际段。需求勾选 `self_arranged_round_trip`（往返交通自行安排）时，不生成出发地往返两段，只保留目的地之间的交通。

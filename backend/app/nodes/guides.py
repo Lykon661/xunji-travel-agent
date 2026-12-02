@@ -1,5 +1,7 @@
 """需求协调、攻略解析、攻略 Agent 分析与访谈节点。"""
+import asyncio
 import copy
+import logging
 import re
 from pathlib import Path
 
@@ -21,7 +23,20 @@ from ..planning_repairs import change_dependencies
 class GuideNodes:
     async def guide_analysis(self,state):
         self.emit(state,"parsing","攻略 Agent 正在整理景点与建议分组")
-        result = await self.guide_agent.brief(state)
+        # 地图定位（高德 + 同名地点判断）与攻略 Agent 同时进行，选点阶段复用其中落在定位范围内的结果。
+        prefetch = asyncio.ensure_future(self.prefetch_locations(state))
+        try:
+            result = await self.guide_agent.brief(state)
+        except BaseException:
+            prefetch.cancel()
+            await asyncio.gather(prefetch,return_exceptions=True)
+            raise
+        try:
+            located = await prefetch
+        except Exception as exc:
+            # 提前定位只是提速：失败时由选点阶段照常定位并报告问题。
+            logging.getLogger(__name__).warning("Location prefetch skipped: %s",type(exc).__name__)
+            located = {}
         prior = state.get("stop_constraints",{})
         texts = user_texts(state)
         def grounded(identity):
@@ -42,7 +57,7 @@ class GuideNodes:
         for kind, identities in (("required", (user_required & required)-set(prior.get("required",[]))-set(state["requirements"].get("required_stop_ids",[]))),
                                  ("excluded", (user_excluded & excluded)-set(prior.get("excluded",[]))-set(state["requirements"].get("excluded_stop_ids",[])))):
             sources.setdefault(kind,{}).update({identity:"message" for identity in identities})
-        return {"requirements":req,"guide_brief":result.model_dump(mode="json"),"stop_constraints":{"required":sorted(required),"excluded":sorted(excluded)},
+        return {"prefetched_stops":located,"requirements":req,"guide_brief":result.model_dump(mode="json"),"stop_constraints":{"required":sorted(required),"excluded":sorted(excluded)},
                 "guide_suggestions":{"required":list(result.required_ids),"excluded":list(result.excluded_ids)},"stop_constraint_sources":sources,
                 "interview":{"summary":result.summary,"questions":[],"history":state.get("decision_history",[]),"confirmed":False},
                 "unmet":[item.model_dump(mode="json") for item in result.unmet],"coordinator_resume":"discover"}

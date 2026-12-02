@@ -25,10 +25,7 @@ class AmapThrottling(unittest.IsolatedAsyncioTestCase):
         self.amap.cache = {}
         self.amap.store = Mock()
         self.amap.batch_state = ContextVar("synthetic_amap_batch",default=None)
-        self.amap.request_slots = asyncio.Semaphore(3)
-        self.amap.request_interval = 0.0
-        self.amap.next_request_at = 0
-        self.amap.rate_limited_until = 0
+        self.amap.lanes = {}
         self.amap.quota_blocked_until = 0
         self.responses = []
         async def send(*args,**kwargs):
@@ -54,29 +51,40 @@ class AmapThrottling(unittest.IsolatedAsyncioTestCase):
 
     def state(self):
         return {"failed":False,"error":None,"calls":0,"session":self.session,
-            "tools":{"maps_text_search":SimpleNamespace(inputSchema={"properties":{"keywords":{"type":"string"}},"required":["keywords"]})}}
+            "tools":{tool:SimpleNamespace(inputSchema={"properties":{"keywords":{"type":"string"}},"required":["keywords"]})
+                     for tool in ("maps_text_search","maps_search_detail")}}
 
-    async def call(self, trip, state):
+    async def call(self, trip, state, tool="maps_text_search", keywords="合成地点"):
         token = self.amap.batch_state.set(state)
         try:
-            return await self.amap.call(trip,"maps_text_search",{"keywords":"合成地点"})
+            return await self.amap.call(trip,tool,{"keywords":keywords})
         finally:
             self.amap.batch_state.reset(token)
 
-    async def test_trips_share_three_slots_without_a_normal_interval(self):
-        await asyncio.gather(*(self.call(f"trip-{number}",self.state()) for number in range(6)))
-        self.assertEqual(self.max_inflight,3)
-        self.assertEqual(self.starts,[0]*6)
-        self.assertEqual(self.waits,[])
+    def assertStarts(self, expected):
+        self.assertEqual(len(self.starts),len(expected))
+        for actual,value in zip(self.starts,expected):
+            self.assertAlmostEqual(actual,value,places=6)
 
-    async def test_one_batch_can_use_three_slots_and_counts_all_requests(self):
+    async def test_one_interface_is_paced_without_an_initial_burst(self):
+        await asyncio.gather(*(self.call(f"trip-{number}",self.state(),keywords=str(number)) for number in range(6)))
+        self.assertLessEqual(self.max_inflight,3)
+        self.assertStarts([0,0.36,0.72,1.08,1.44,1.8])
+
+    async def test_interfaces_are_paced_independently(self):
         state = self.state()
-        await asyncio.gather(*(self.call("trip",state) for _ in range(6)))
-        self.assertEqual(self.max_inflight,3)
-        self.assertEqual(state["calls"],6)
-        self.assertEqual(self.starts,[0]*6)
+        await asyncio.gather(self.call("trip",state,"maps_text_search","甲"),self.call("trip",state,"maps_search_detail","甲"),
+                             self.call("trip",state,"maps_text_search","乙"))
+        self.assertStarts([0,0,0.36])
+        self.assertEqual(state["calls"],3)
         records = [call.args[3] for call in self.amap.store.query.call_args_list]
-        self.assertEqual(sorted(record["round_calls"] for record in records),list(range(1,7)))
+        self.assertEqual(sorted(record["round_calls"] for record in records),[1,2,3])
+
+    async def test_identical_concurrent_requests_are_sent_once(self):
+        state = self.state()
+        results = await asyncio.gather(*(self.call("trip",state) for _ in range(3)))
+        self.assertEqual(self.session.call_tool.await_count,1)
+        self.assertEqual(results,[{"pois":[]}]*3)
 
     async def test_transient_frequency_error_slows_down_and_recovers_without_stopping_the_batch(self):
         self.responses = [reply({"status":"0","infocode":"10021","info":"CUQPS_HAS_EXCEEDED_THE_LIMIT"}),reply({"pois":[]})]
@@ -84,11 +92,20 @@ class AmapThrottling(unittest.IsolatedAsyncioTestCase):
         result = await self.call("trip",state)
         self.assertEqual(result,{"pois":[]})
         self.assertEqual(self.starts,[0,5])
-        self.assertEqual(self.amap.request_interval,0.5)
+        self.assertEqual(self.amap.lanes["maps_text_search"]["interval"],0.72)
         self.assertFalse(state["failed"])
         failures = [call.args[3] for call in self.amap.store.query.call_args_list if call.args[3].get("status") == "error"]
         self.assertEqual(failures[0]["provider_code"],"10021")
         self.assertTrue(failures[0]["request_attempted"])
+
+    async def test_interval_recovers_after_consecutive_successes(self):
+        self.responses = [reply({"status":"0","infocode":"10021"})]
+        state = self.state()
+        for number in range(17):
+            await self.call("trip",state,keywords=str(number))
+        lane = self.amap.lanes["maps_text_search"]
+        self.assertEqual(lane["interval"],0.36)
+        self.assertFalse(state["failed"])
 
     async def test_minute_window_uses_longer_backoff(self):
         self.responses = [reply({"status":"0","infocode":"10004"}),reply({"pois":[]})]
@@ -106,10 +123,10 @@ class AmapThrottling(unittest.IsolatedAsyncioTestCase):
         self.assertIn("重试两次",str(caught.exception))
         self.assertEqual(self.starts,[0,5,15])
         self.assertTrue(state["failed"])
-        cooldown = self.amap.rate_limited_until
+        cooldown = self.amap.lanes["maps_text_search"]["cooldown_until"]
         with self.assertRaises(ToolError):
             await self.call("trip",state)
-        self.assertEqual(self.amap.rate_limited_until,cooldown)
+        self.assertEqual(self.amap.lanes["maps_text_search"]["cooldown_until"],cooldown)
         self.assertEqual(self.session.call_tool.await_count,3)
         self.assertFalse(self.amap.store.query.call_args.args[3]["request_attempted"])
 

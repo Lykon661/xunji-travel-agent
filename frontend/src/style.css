@@ -680,6 +680,13 @@ label small { font-weight: 400; color: var(--text-3); }
 .with-action > button { flex-shrink: 0; }
 
 .workspace-loading { margin: var(--s4) var(--gutter) 0; background: var(--primary-soft); border: 1px solid var(--primary-border); border-radius: var(--r-md); }
+.draft-preview { margin: var(--s2) var(--gutter) 0; padding: 12px 16px; background: var(--surface); border: 1px solid var(--primary-border); border-radius: var(--r-md); }
+.draft-preview h2 { margin: 0; font-size: var(--fs-md); }
+.draft-preview p { margin: 4px 0 8px; font-size: var(--fs-sm); color: var(--text-2); }
+.draft-preview ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: var(--fs-sm); line-height: 1.6; }
+.draft-preview li { display: flex; gap: 10px; }
+.draft-preview li strong { flex: none; min-width: 6.5em; color: var(--text); }
+.draft-preview li span { color: var(--text-2); }
 
 .empty-panel {
   padding: var(--s10) var(--s5);
@@ -1353,6 +1360,7 @@ label small { font-weight: 400; color: var(--text-3); }
   .context-panel { grid-template-columns: 1fr; padding: 0; }
   .error-banner, .info-banner { margin: var(--s3) var(--s2) 0; padding: 10px 12px; font-size: var(--fs-xs); }
   .workspace-loading { margin: var(--s3) var(--s2) 0; }
+  .draft-preview { margin: var(--s2) var(--s2) 0; }
   .welcome { padding: var(--s8) var(--gutter); }
   .welcome h1 { font-size: 32px; }
   .welcome-steps { padding: var(--s5); }

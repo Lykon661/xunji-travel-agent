@@ -238,7 +238,9 @@ export interface Trip {id: string; title: string; version: number; updated_at: s
 export interface TripSummary {id: string; title: string; stage: string; version: number; updated_at: string; active_run: string | null}
 export interface Version {version: number; document: TripDocument; created_at: string}
 export type VersionSummary = Pick<Version,'version' | 'created_at'>
-export interface ProgressEvent {id: number; kind: string; message: string; time: string; stage?: string}
+export interface ProgressEvent {id: number; kind: string; message: string; time: string; stage?: string; days?: PreviewDay[]}
+/** 选点后先推送的每日景点（交通、时刻仍在核对） */
+export interface PreviewDay {date: string; city: string; stops: string[]}
 
 export type ModelApi = 'openai-completions' | 'openai-responses' | 'openai-codex-responses' | 'anthropic-messages' | 'google-generative-ai' | 'mistral-conversations'
 export type ThinkingLevel = 'default' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
